@@ -178,11 +178,6 @@ def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monke
     bx, by = int(w * 0.5), int(h * 0.5)
     ImageDraw.Draw(swapped).rectangle((bx - 20, by - 20, bx + 20, by + 20), fill=(230, 40, 40))
 
-    f1 = _frame_with_grid(base, seq=1, t=10.0, meta_received=True)
-    f2 = _frame_with_grid(swapped, seq=2, t=10.1, meta_received=True)
-    # Newer binary frame 3 arrived without media.frame.meta yet!
-    f3_no_meta = _frame_with_grid(swapped, seq=3, t=10.2, meta_received=False)
-
     async def run():
         ws = _AckWS()
         s = ws.session = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
@@ -191,6 +186,11 @@ def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monke
         s.platform = "macos"
         s.owner = True
         s.capabilities.add("seed.direct")
+        # The ACK uses session time. Pre-click frames must not look like
+        # post-click observations when the metadata grace period expires.
+        f1 = _frame_with_grid(base, seq=1, t=s.clock.now())
+        f2 = _frame_with_grid(swapped, seq=2, t=s.clock.now())
+        f3_no_meta = _frame_with_grid(swapped, seq=3, t=s.clock.now(), meta_received=False)
         s.ring.push(f1)
         s.ring.push(f2)
         s.ring.push(f3_no_meta)
