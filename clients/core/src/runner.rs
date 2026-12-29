@@ -452,7 +452,7 @@ pub fn run_with_output(
                 let mut flush_now = false;
                 if let Some(posted) = c.take_action_posted_at() {
                     action_armed_at = Some(posted);
-                    if pacer.note_boundary(Some(posted), true) {
+                    if pacer.note_boundary_with_verification(Some(posted), true, true) {
                         flush_now = true;
                     }
                 } else if count != c.results_total() {
@@ -465,6 +465,9 @@ pub fn run_with_output(
                 }
                 if is_user_turn_boundary(ev.as_ref()) && pacer.note_boundary(None, false) {
                     flush_now = true;
+                }
+                if is_verification_end_event(ev.as_ref()) {
+                    pacer.end_verification();
                 }
 
                 if let Some(max_edge) = c.take_pending_inspect() {
@@ -540,7 +543,7 @@ pub fn run_with_output(
                                     return Err("desktop capture refused".into());
                                 }
                                 let done = Instant::now();
-                                pacer.note_sent(done, c.last_frame_captured_at());
+                                pacer.note_sent_changed(done, c.last_frame_captured_at(), changed.then_some(done));
                                 if !pacer.has_action_boundary() {
                                     action_armed_at = None;
                                 }
@@ -698,6 +701,22 @@ const ACTION_IDLE_CONFIRM: Duration = Duration::from_millis(80);
 /// cooled-down frame change should flush immediately.
 fn is_user_turn_boundary(event: Option<&BrainEvent>) -> bool {
     matches!(event, Some(BrainEvent::Label(l)) if matches!(l.label.as_str(), "Listening" | "Thinking"))
+}
+
+fn is_verification_end_event(event: Option<&BrainEvent>) -> bool {
+    matches!(
+        event,
+        Some(BrainEvent::Label(l)) if matches!(l.label.as_str(), "Idle" | "Paused")
+    ) || matches!(
+        event,
+        Some(BrainEvent::TaskUpdated(t))
+            if matches!(t.state.as_str(), "done" | "stopped" | "failed" | "cancelled")
+    ) || matches!(event, Some(BrainEvent::Error(_)))
+        || matches!(
+            event,
+            Some(BrainEvent::LiveTranscript(t))
+                if t.role == crate::protocol::brain::Speaker::Agent && t.is_final == Some(true)
+        )
 }
 
 // Let the window paint after posted input, then check again for delayed UI.
@@ -911,7 +930,7 @@ fn wait_for_task_with_live<T: Transport>(
         let mut flush_now = false;
         if let Some(posted) = c.take_action_posted_at() {
             action_armed_at = Some(posted);
-            if pacing_supported == Some(true) && pacer.note_boundary(Some(posted), true) {
+            if pacing_supported == Some(true) && pacer.note_boundary_with_verification(Some(posted), true, true) {
                 flush_now = true;
             }
         }
@@ -942,6 +961,9 @@ fn wait_for_task_with_live<T: Transport>(
         }
         if pacing_supported == Some(true) && is_user_turn_boundary(event.as_ref()) && pacer.note_boundary(None, false) {
             flush_now = true;
+        }
+        if is_verification_end_event(event.as_ref()) {
+            pacer.end_verification();
         }
 
         if let Some(max_edge) = c.take_pending_inspect() {
@@ -1008,7 +1030,7 @@ fn wait_for_task_with_live<T: Transport>(
                             return Ok(());
                         }
                         let done = Instant::now();
-                        pacer.note_sent(done, c.last_frame_captured_at());
+                        pacer.note_sent_changed(done, c.last_frame_captured_at(), changed.then_some(done));
                         if !pacer.has_action_boundary() {
                             action_armed_at = None;
                         }
