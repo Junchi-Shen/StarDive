@@ -6,7 +6,7 @@
 
 <h1 align="center">StarDive — Open-Source OpenAI Skydive &amp; Freefall Alternative</h1>
 
-<p align="center"><b>One sentence. Hands free.</b><br />Cross-platform <b>Skydive</b> &amp; <b>Freefall</b> desktop voice agent for <b>macOS &amp; Windows</b> — control your screen by voice or text (English &amp; Mandarin).<br />Runs silently in the background without hijacking your cursor, or takes over with your permission and stops on double-<code>Esc</code>.</p>
+<p align="center"><b>One sentence. Hands free.</b><br />Cross-platform <b>Skydive</b> &amp; <b>Freefall</b> desktop voice agent for <b>macOS &amp; Windows</b> — control your screen by voice or text (English &amp; Mandarin).<br />Drives your real mouse and keyboard by default, or switch to Background mode to keep your cursor free. Stops on double-<code>Esc</code>.</p>
 
 <p align="center"><b><a href="https://www.starixs.com/downloads/stardive/en">Open the Official StarDive Download Page</a></b> · <a href="#demos">Live Demos</a> · <a href="#why-stardive">Why StarDive</a> · <a href="#editions">Compare Editions</a> · <a href="#modes">How It Works</a> · <a href="#install">Download Guide</a> · <a href="#community">Community</a></p>
 
@@ -154,15 +154,15 @@ Both editions share the same public **Skydive**-style desktop control core. Pick
 
 ## Operating Modes
 
-Unlike foreground-only **Skydive** tools that hijack your cursor, StarDive defaults to silent **Background** control and reserves real mouse/keyboard input for explicit **Drive** mode:
+StarDive starts in **Drive** mode, which uses your real mouse and keyboard. Unlike foreground-only **Skydive** tools, it also offers a **Background** mode that leaves your cursor free:
 
 | Mode | Example request | Who acts | Real input | Safety &amp; takeover boundary |
 |---|---|---|---|---|
 | **Background** | “Type apple in Search and submit.” | Executes via native AX / process controls | **Background only** | Keeps your cursor free; stops on focus/scope mismatch |
-| **Drive** | “Click Search once.” | Requires explicit foreground permission | **Real input** | Move the mouse or press **`Esc` twice** anytime |
+| **Drive** (default) | “Click Search once.” | Real mouse and keyboard input in the foreground | **Real input** | Move the mouse or press **`Esc` twice** anytime |
 
 > [!TIP]
-> **First safe trial**: select one non-sensitive screen to share (all other displays stay strictly isolated) → start in **Background** mode to keep your cursor free → switch to **Drive** only when real pointer/keyboard input is needed → press **`Esc` twice** anytime to stop both task and voice transmission (on Windows elevated windows, click **Stop** in the floating panel). See [Privacy and safety](SECURITY.md).
+> **First safe trial**: select one non-sensitive screen to share (all other displays stay strictly isolated) → switch to **Background** mode first to keep your cursor free → return to **Drive** only when real pointer/keyboard input is needed → press **`Esc` twice** anytime to stop both task and voice transmission (on Windows elevated windows, click **Stop** in the floating panel). See [Privacy and safety](SECURITY.md).
 
 ---
 

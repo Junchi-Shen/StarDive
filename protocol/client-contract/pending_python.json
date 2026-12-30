@@ -35,12 +35,6 @@
       "id": "README-01/no-banned-legacy-product-identity",
       "rule": "R-NAMING-01",
       "reason": "Pre-Phase-2 #871 bug: README.md and README.zh-CN.md re-introduced banned legacy product branding violating ADR 0004."
-    },
-    {
-      "suite": "readme_guard",
-      "id": "README-02/default-mode-matches-drive-spec",
-      "rule": "R-MODE-01",
-      "reason": "Pre-Phase-2 #871 bug: README.md and README.zh-CN.md claim StarDive defaults to silent Background mode, contradicting x-default-mode='drive' and ADR 0003."
     }
   ]
 }
