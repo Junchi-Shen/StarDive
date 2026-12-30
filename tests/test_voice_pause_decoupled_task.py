@@ -57,14 +57,11 @@ class _SlowMultiStepAdapter(ModelSessionAdapter):
 class _FakeWS:
     def __init__(self, holder: list[Session | None]) -> None:
         self.messages: list[dict] = []
-        self.states: list[dict] = []
         self._holder = holder
 
     async def send(self, raw) -> None:
         msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
         self.messages.append(msg)
-        if msg.get("type") == "live.state":
-            self.states.append(msg["data"])
         if msg.get("type") == "computer.commands":
             s = self._holder[0]
             if s is not None:
@@ -309,10 +306,12 @@ async def _until(predicate, timeout: float = 3.0) -> None:
             await asyncio.sleep(0.005)
 
 
-async def _wait_for_retirement(session: Session, states: list[dict]) -> None:
-    # retire_paused_live detaches the agent before the client receives the
-    # final state. The earlier pause also has on=False, but task_active=True.
-    await _until(lambda: session.live is None and states and states[-1].get("task_active") is False)
+async def _until_retired(client) -> None:
+    # live_stop detaches the agent before asynchronous cleanup. The client
+    # receives the terminal state only after retire_paused_live finishes it.
+    await _until(
+        lambda: client.session.live is None and client.states and client.states[-1].get("task_active") is False
+    )
 
 
 def test_idle_manual_keep_task_pause_flushes_duplex_utterance_and_executes_muted(monkeypatch):
@@ -348,7 +347,7 @@ def test_idle_manual_keep_task_pause_flushes_duplex_utterance_and_executes_muted
             now[0] += 0.02
             await client.session.receive(HEADER.pack(2, now[0], 99) + chunk)
 
-            await _wait_for_retirement(client.session, client.states)
+            await _until_retired(client)
             assert dial.call_count == 1
             assert client.commands == ["click 320 200"]
             assert any("已执行完成" in ans for ans in client.answers)
@@ -383,7 +382,7 @@ def test_idle_manual_keep_task_pause_enforces_speaker_lock_and_retires_on_reject
             assert agent.duplex.gate.state == "open"
 
             await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
-            await _wait_for_retirement(client.session, client.states)
+            await _until_retired(client)
 
             assert not dial.called
             assert client.commands == []
@@ -545,7 +544,8 @@ def test_mid_task_keep_task_pause_discards_new_duplex_speech_and_finishes_runnin
             assert agent.duplex.gate.state == "closed"
             assert agent.duplex.current is None
             await client.ack_all()
-            await _wait_for_retirement(client.session, client.states)
+            await _until_retired(client)
+            assert client.states[-1]["on"] is False and client.states[-1]["audio_on"] is False
             assert client.commands == ["click 320 200"]
             assert any("原任务已完成" in ans for ans in client.answers)
             assert agent.stats["turns"] == 1
@@ -596,7 +596,7 @@ def test_idle_flush_cancelled_by_user_nack_during_verification_retires_cleanly(m
             # User hits Left Shift + X (stop task) while verification is still running.
             await client.session.receive(json.dumps({"type": "computer.input.nack", "data": {"scope": "user-input"}}))
             release.set()
-            await _wait_for_retirement(client.session, client.states)
+            await _until_retired(client)
 
             assert not dial.called
             assert client.states[-1]["on"] is False
@@ -656,7 +656,7 @@ def test_idle_manual_keep_task_pause_while_finishing_is_in_flight_completes_task
             assert client.states[0]["on"] is False and client.states[0]["task_active"] is True
 
             release.set()
-            await _wait_for_retirement(client.session, client.states)
+            await _until_retired(client)
             assert dial.call_count == 1
             assert client.commands == ["click 320 200"]
             assert any("收尾中关麦仍执行完成" in ans for ans in client.answers)
@@ -699,7 +699,7 @@ def test_idle_manual_keep_task_pause_absorbs_filler_and_retires_cleanly(monkeypa
             assert agent.duplex.gate.state == "open"
 
             await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
-            await _wait_for_retirement(client.session, client.states)
+            await _until_retired(client)
 
             assert agent.stats["turns"] == 0
             assert client.commands == []
@@ -749,10 +749,15 @@ def test_idle_manual_keep_task_pause_flushes_non_duplex_vad_utterance():
             assert agent.vad.is_speaking is True
 
             await session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
-            await _wait_for_retirement(session, ws.states)
+            await _until(
+                lambda: (
+                    session.live is None
+                    and any(m["type"] == "live.state" and m["data"].get("task_active") is False for m in ws.messages)
+                )
+            )
 
             assert adapter.calls >= 1
-            live_states = ws.states
+            live_states = [m["data"] for m in ws.messages if m.get("type") == "live.state"]
             assert any(s.get("on") is False and s.get("task_active") is True for s in live_states)
             assert live_states[-1].get("on") is False and live_states[-1].get("task_active") is False
             assert any(
@@ -855,7 +860,7 @@ def test_idle_manual_flush_stop_phrase_with_busy_candidate_retires_cleanly(monke
             monkeypatch.setattr(client.session, "label", track_label)
 
             await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
-            await _wait_for_retirement(client.session, client.states)
+            await _until_retired(client)
 
             assert not any(e.get("type") == "response.create" for e in peer.sent)
             assert "Listening" not in seen_labels
@@ -906,7 +911,7 @@ def test_discard_audio_while_paused_during_verification_retires_cleanly(monkeypa
 
             # Late discard arrives while verification is in-flight and mic is paused.
             await client.session.receive(json.dumps({"type": "input.audio.end", "data": {"discard": True}}))
-            await _wait_for_retirement(client.session, client.states)
+            await _until_retired(client)
 
             assert client.states[-1]["on"] is False
             assert client.states[-1]["audio_on"] is False
@@ -979,10 +984,15 @@ def test_non_duplex_pause_with_inflight_speech_check_retires_cleanly(monkeypatch
             # (or verify pause_audio cancelled it immediately).
             await _until(lambda: adapter.calls >= 1 and (agent._active_turn is None or agent._active_turn.done()))
             check_release.set()
-            await _wait_for_retirement(session, ws.states)
+            await _until(
+                lambda: (
+                    session.live is None
+                    and any(m["type"] == "live.state" and m["data"].get("task_active") is False for m in ws.messages)
+                )
+            )
 
             assert adapter.calls >= 1
-            live_states = ws.states
+            live_states = [m["data"] for m in ws.messages if m.get("type") == "live.state"]
             assert live_states[-1].get("on") is False and live_states[-1].get("task_active") is False
         finally:
             await agent.close()
@@ -1020,7 +1030,7 @@ def test_idle_immediate_mute_filler_without_trailing_silence_absorbs_locally(mon
             assert agent.duplex.current.probe is None
 
             await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
-            await _wait_for_retirement(client.session, client.states)
+            await _until_retired(client)
 
             assert agent.stats["turns"] == 0
             assert not any(e.get("type") == "response.create" for e in peer.sent)
@@ -1125,7 +1135,7 @@ def test_idle_manual_flush_double_pause_is_idempotent_and_resets_gate_clock(monk
 
             # Duplicate pause must be idempotent and keep the in-flight flushed utterance running.
             await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
-            await _wait_for_retirement(client.session, client.states)
+            await _until_retired(client)
 
             assert speech_cand.seq == 16
 
@@ -1205,7 +1215,7 @@ def test_native_vad_idle_manual_keep_task_pause_flushes_and_executes_muted(monke
             assert client.states[0]["task_active"] is True
             assert agent.native_vad.gate._last_ts is None
 
-            await _wait_for_retirement(client.session, client.states)
+            await _until_retired(client)
             assert dial.call_count == 1
             assert client.commands == ["click 320 200"]
             assert any("原生断句闭麦已执行" in ans for ans in client.answers)
@@ -1241,7 +1251,7 @@ def test_native_vad_idle_manual_keep_task_pause_speaker_rejection_retires_cleanl
             assert agent.native_vad.gate.state == "open"
 
             await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
-            await _wait_for_retirement(client.session, client.states)
+            await _until_retired(client)
 
             assert dial.call_count == 0
             assert client.commands == []
@@ -1275,7 +1285,7 @@ def test_native_vad_idle_manual_keep_task_pause_server_filtered_retires_cleanly(
             assert agent.native_vad.gate.state == "open"
 
             await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
-            await _wait_for_retirement(client.session, client.states)
+            await _until_retired(client)
 
             assert dial.call_count == 1
             assert client.commands == []
@@ -1338,7 +1348,7 @@ def test_native_vad_idle_manual_keep_task_pause_waits_for_inflight_speaker_verif
 
             # Verification finishes as OWNER -> speech must upload and execute rather than being discarded.
             release.set()
-            await _wait_for_retirement(client.session, client.states)
+            await _until_retired(client)
 
             assert dial.call_count == 1
             assert client.commands == ["click 320 200"]
@@ -1376,7 +1386,7 @@ def test_native_vad_discard_audio_while_paused_retires_cleanly(monkeypatch):
             assert client.states[0]["task_active"] is True
 
             await client.session.receive(json.dumps({"type": "input.audio.end", "data": {"discard": True}}))
-            await _wait_for_retirement(client.session, client.states)
+            await _until_retired(client)
 
             assert client.states[-1]["on"] is False
             assert not client.states[-1].get("task_active")
