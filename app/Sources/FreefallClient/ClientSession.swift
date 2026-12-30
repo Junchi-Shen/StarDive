@@ -3345,6 +3345,8 @@ public final class ClientSession {
                                       afterClickMaxAgeMs: afterClickMaxAgeMs,
                                       folder: folder, reviewedProcess: owner,
                                       frameRecipient: frameRecipient,
+                                      sensitiveIntent: cmd.sensitive_intent == true,
+                                      hasHighRiskDialog: failClosedOnAXFailure,
                                       preDispatchCheck: preDispatchCheck)
                 }
             }
