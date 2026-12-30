@@ -663,7 +663,7 @@ impl<T: Transport> Client<T> {
                     ok: false,
                     at,
                     error: Some("screen_unavailable".into()),
-                    observed: Some(json!({ "via": "none", "posted": "0" })),
+                    observed: json!({ "via": "none", "posted": "0" }),
                 });
             }
         }
@@ -688,7 +688,7 @@ impl<T: Transport> Client<T> {
                 ok: false,
                 at,
                 error: Some("screen_unavailable".into()),
-                observed: Some(json!({ "via": "none", "posted": "0" })),
+                observed: json!({ "via": "none", "posted": "0" }),
             });
         }
         self.send_results()
@@ -1090,7 +1090,7 @@ impl<T: Transport> Client<T> {
         // does not prove it; one that does not answer is no more ours.
         while Instant::now() < deadline {
             if self.final_gate.stopped() {
-                return Err("input: stopped".into());
+                return Err("mode_unavailable: stopped".into());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             let wait = if self.final_gate.run().is_some() {
@@ -1201,7 +1201,7 @@ impl<T: Transport> Client<T> {
     /// Answer a pending `confirm.request` (used when `ConfirmPolicy::Defer` is active).
     pub fn send_confirm_reply(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
         if approved && self.stopped() {
-            return Err("input: stopped".into());
+            return Err("mode_unavailable: stopped".into());
         }
         self.send(
             ev::CONFIRM_REPLY,
@@ -2110,7 +2110,7 @@ impl<T: Transport> Client<T> {
                         ok: false,
                         at,
                         error: Some("stale_target".into()),
-                        observed: Some(json!({ "via": "none", "posted": "0" })),
+                        observed: json!({ "via": "none", "posted": "0" }),
                     });
                     had_finished = true;
                 }
@@ -2162,7 +2162,7 @@ impl<T: Transport> Client<T> {
                     ok: false,
                     at,
                     error: Some("stale_context".into()),
-                    observed: Some(json!({ "via": "none", "posted": "0" })),
+                    observed: json!({ "via": "none", "posted": "0" }),
                 });
             } else {
                 kept.push_back(cmd);
@@ -2179,7 +2179,7 @@ impl<T: Transport> Client<T> {
         let results = std::mem::take(&mut self.finished);
         // Keep the single-use proof out of the resident client's result history.
         for mut result in results.iter().cloned() {
-            if let Some(Value::Object(fields)) = &mut result.observed {
+            if let Value::Object(fields) = &mut result.observed {
                 fields.remove("confirm_token");
             }
             push_bounded(&mut self.results, result);
@@ -2291,7 +2291,7 @@ impl<T: Transport> Client<T> {
                     ok: true,
                     at,
                     error: None,
-                    observed: Some(observed),
+                    observed,
                 }
             }
             Err(error) => {
@@ -2310,7 +2310,7 @@ impl<T: Transport> Client<T> {
                 // a client-side zero-delivery veto for an executed action in the replay lock.
                 let zero_delivery = input_posted.is_none() && ax_posted.is_none();
                 let observed = if zero_delivery {
-                    Some(if error == "local_ax_guard_confirm" {
+                    if error == "local_ax_guard_confirm" {
                         if let Some(d) = &self.dialogue_confirm {
                             json!({"via":"none","posted":"0","confirm_token":d.token,"confirm_summary":d.summary})
                         } else {
@@ -2318,10 +2318,10 @@ impl<T: Transport> Client<T> {
                         }
                     } else {
                         json!({"via":"none","posted":"0"})
-                    })
+                    }
                 } else if error == "effect_unknown" {
                     let via = input_via.unwrap_or("hid-events");
-                    Some(json!({ "via": via, "posted": "unknown", "quit": "unverified" }))
+                    json!({ "via": via, "posted": "unknown", "quit": "unverified" })
                 } else {
                     let mode = c.mode.unwrap_or(self.cfg.mode);
                     let via = input_via.unwrap_or(if ax_posted.is_some() {
@@ -2331,7 +2331,7 @@ impl<T: Transport> Client<T> {
                     } else {
                         "hid-events"
                     });
-                    Some(json!({ "via": via, "posted": "unknown" }))
+                    json!({ "via": via, "posted": "unknown" })
                 };
                 CommandResult {
                     cmd_id: c.cmd_id.clone(),
@@ -2579,7 +2579,9 @@ impl<T: Transport> Client<T> {
         if let Line::Open { target } = &line {
             self.last_open_id = None;
             let receipt = self.open(target)?;
-            if receipt.get("via").and_then(Value::as_str) == Some("windows-app") {
+            if receipt.get("via").and_then(Value::as_str) == Some("workspace")
+                && receipt.get("open").and_then(Value::as_str) == Some("app")
+            {
                 self.last_open_id = Some(c.cmd_id.clone());
             }
             return Ok(receipt);
@@ -3177,7 +3179,7 @@ impl<T: Transport> Client<T> {
             && self.b.input.held().is_empty()
         {
             self.b.input.open_app(name)?;
-            return Ok(json!({"via":"windows-app","open":"app","opened_app":name}));
+            return Ok(json!({"via":"workspace","open":"app","opened_app":name}));
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
