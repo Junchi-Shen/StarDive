@@ -994,7 +994,7 @@ class LiveStep:
                 name if isinstance(name, str) and name else None,
                 bundle if isinstance(bundle, str) and bundle else None,
             )
-            if observed.get("via") == "windows-app":
+            if observed.get("via") in ("workspace", "windows-app"):
                 cmd_id = (item or {}).get("cmd_id") or (reply or {}).get("cmd_id")
                 self.open_cmd_id = cmd_id if isinstance(cmd_id, str) and cmd_id else None
 
@@ -1446,9 +1446,10 @@ class WireSink(Executor):
             observed = (reply or {}).get("observed")
             via = observed.get("via") if isinstance(observed, dict) else None
             receipt = "no_ack" if not reply else "ack" if reply.get("ok") is True else error_code(reply.get("error"))
+            trace_via = "workspace" if via == "windows-app" else via
             self.trace_receipt(
                 receipt=receipt,
-                via=via if isinstance(via, str) and via in CHANNELS else "unknown",
+                via=trace_via if isinstance(trace_via, str) and trace_via in CHANNELS else "unknown",
                 verb=cmd.verb,
                 serial=s.serial,
                 **input_diagnostics(observed),
@@ -1509,7 +1510,7 @@ class WireSink(Executor):
         if native_open:
             if not (
                 isinstance(observed, dict)
-                and observed.get("via") == "windows-app"
+                and observed.get("via") in ("workspace", "windows-app")
                 and observed.get("open") == "app"
                 and observed.get("opened_app") == cmd.args["text"]
             ):
@@ -2176,7 +2177,7 @@ class SessionBrain(Brain):
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (
-                error == AX_FOCUS_FAILED
+                error_code(error) == AX_FOCUS_FAILED
                 and cmd.verb in ("el_type", "el_press")
                 and str(cmd.args.get("table") or "").startswith("ui_")
                 and self._recoveries < MAX_RECOVERIES
@@ -2192,14 +2193,14 @@ class SessionBrain(Brain):
                     f"{cmd.raw} did not run ({AX_FOCUS_FAILED}): the control refused accessibility focus "
                     "and no input was posted. Click the target on screen and continue directly."
                 )
-            elif error == "mode_unavailable":
+            elif error_code(error) == "mode_unavailable":
                 # A remote request must never lift a local stop.
                 self.killswitch.trigger(
                     "客户端已暂停或操作模式不匹配。请检查模式，再从小岛输入新指令。"
                     if self.cfg.language.startswith("zh")
                     else "The client is paused or in a different mode. Check the mode and enter a new request in the island."
                 )
-            elif error == "type_target_mismatch":
+            elif error_code(error) == "type_target_mismatch":
                 self.killswitch.trigger("the client reported typing into another field")
             elif (
                 error == "bad_command: element takes no text"

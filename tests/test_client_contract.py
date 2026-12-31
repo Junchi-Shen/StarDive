@@ -54,8 +54,9 @@ MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 BANNED_LEGACY_NAME = "sky" + "dive"
 SWIFT_WIRE_ERR_RE = re.compile(r'(?:\b(?:fail|refuse)\(\s*|error:\s*)"([a-z][a-z0-9_]*)(?::|"|\s[^"]*")')
 RUST_WIRE_ERR_RE = re.compile(
-    r'(?:error:\s*Some\(\s*|Err\(\s*(?:format!\(\s*)?|\.ok_or(?:_else)?\(\s*(?:\|\|\s*)?|refusal_error:\s*|target_refusal_error:\s*)"([a-z][a-z0-9_]*)(?::|")'
-    r'|(?:error:\s*Some\(\s*|Err\(\s*(?:format!\(\s*)?|\.ok_or(?:_else)?\(\s*(?:\|\|\s*)?|refusal_error:\s*|target_refusal_error:\s*)"([a-z][a-z0-9_]*_[a-z0-9_]+)\s',
+    r'(?:error:\s*Some\(\s*|Err\(\s*(?:format!\(\s*)?|\.ok_or(?:_else)?\(\s*(?:\|\|\s*)?|refusal_error:\s*|target_refusal_error:\s*|uia_act_err\(\s*|\.map_err\(\s*\|[^|]*\|\s*(?:format!\(\s*)?)"([a-z][a-z0-9_]*)(?::|")'
+    r'|(?:error:\s*Some\(\s*|Err\(\s*(?:format!\(\s*)?|\.ok_or(?:_else)?\(\s*(?:\|\|\s*)?|refusal_error:\s*|target_refusal_error:\s*)"([a-z][a-z0-9_]*_[a-z0-9_]+)\s'
+    r'|move\s*\|[^|]+\|\s*format!\(\s*"([a-z][a-z0-9_]*):',
     re.S,
 )
 RUST_WIRE_ERR_FILES = (
@@ -70,6 +71,7 @@ RUST_WIRE_ERR_FILES = (
     "clients/windows/src/win/ax.rs",
     "clients/windows/src/win/ax_guard.rs",
     "clients/windows/src/win/clipboard.rs",
+    "clients/windows/src/win/launch.rs",
     "clients/windows/src/win/overlay.rs",
     "clients/windows/src/win/review.rs",
     "clients/windows/src/background.rs",
@@ -267,6 +269,7 @@ class _FakeSession:
 def test_all_contract_json_files_parse_and_have_valid_schemas():
     expected_files = {
         "error_codes.json",
+        "error_feedback_cases.json",
         "gate1_cases.json",
         "arbiter_cases.json",
         "keys_cases.json",
@@ -860,7 +863,7 @@ def test_error_codes_catalog_protocol_schema_live_activity_and_static_client_sca
         # truncate production code in session.rs or win/input.rs.
         prod_text = re.split(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{", text, maxsplit=1)[0]
         for m in RUST_WIRE_ERR_RE.finditer(prod_text):
-            code = m.group(1) or m.group(2)
+            code = m.group(1) or m.group(2) or m.group(3)
             rust_matched.add(code)
             assert code in seen_codes or code in known_unregistered_codes, (
                 f"{rel}: uncataloged Rust wire error code {code!r}"
@@ -870,12 +873,56 @@ def test_error_codes_catalog_protocol_schema_live_activity_and_static_client_sca
         f"Rust static wire error scanner missed core session/input codes: {rust_matched}"
     )
 
-    # Verify known_unregistered_client_errors entries still exist (bidirectional burn-down)
-    for item in allowlist["known_unregistered_client_errors"]:
-        target_text = (ROOT / item["file"]).read_text(encoding="utf-8")
-        assert item["token"] in target_text, (
-            f"stale known_unregistered_client_errors entry {item['token']!r} in {item['file']}; remove it!"
-        )
+    # Verify known_unregistered_client_errors has burned down to 0 (all Rust client errors canonicalized)
+    assert allowlist["known_unregistered_client_errors"] == [], (
+        f"all Rust client error prefixes must be canonicalized: {allowlist['known_unregistered_client_errors']}"
+    )
+
+    # CommandResult.observed.via enum MUST match x-observed-via 1:1 and validate positive/negative schema fixtures.
+    cmd_res_schema = SPEC["$defs"]["CommandResult"]
+    assert "observed" in cmd_res_schema.get("required", []), "CommandResult must require observed"
+    observed_via_enum = cmd_res_schema["properties"]["observed"]["properties"]["via"]["enum"]
+    assert set(observed_via_enum) == set(SPEC["x-observed-via"]), (
+        f"CommandResult.observed.via enum drifted from x-observed-via: {observed_via_enum}"
+    )
+    cmd_res_validator = Draft202012Validator({"$defs": SPEC["$defs"], "$ref": "#/$defs/CommandResult"})
+    schema_case_ids: set[str] = set()
+    for sc in data["command_result_schema_cases"]:
+        scid = sc["id"]
+        assert scid not in schema_case_ids, f"duplicate command_result_schema_cases id {scid}"
+        schema_case_ids.add(scid)
+        errs = list(cmd_res_validator.iter_errors(sc["result"]))
+        if sc["expect_valid"]:
+            assert not errs, f"{scid}: expected valid CommandResult, got {errs}"
+        else:
+            assert errs, f"{scid}: expected schema rejection for {sc['result']}"
+
+    # ErrorEvent & LiveState cross-language field parity (v1.json == Rust == Protocol.swift)
+    spec_err_fields = set(SPEC["$defs"]["Error"]["properties"])
+    assert {"code", "message", "speech_fallback", "audio_end_id", "terminal", "task_id", "category"} <= spec_err_fields
+    for rel, pat in (
+        ("clients/protocol/src/lib.rs", r"pub struct ErrorEvent\s*\{([^}]+)\}"),
+        ("app/Sources/FreefallCore/Protocol.swift", r"public struct ErrorEvent[^{]*\{([^}]+)\}"),
+    ):
+        body = re.search(pat, (ROOT / rel).read_text(encoding="utf-8"), re.S)
+        assert body is not None, f"ErrorEvent struct not found in {rel}"
+        for field in spec_err_fields:
+            assert re.search(rf"\b{field}\b", body.group(1)), f"{rel}: ErrorEvent missing field {field}"
+
+    spec_ls_fields = set(SPEC["$defs"]["LiveState"]["properties"])
+    assert {"on", "error", "error_code", "error_category"} <= spec_ls_fields
+    for rel, pat, required_ls in (
+        ("clients/protocol/src/brain.rs", r"pub struct LiveState\s*\{([^}]+)\}", spec_ls_fields),
+        (
+            "app/Sources/FreefallCore/Protocol.swift",
+            r"public struct LiveState[^{]*\{([^}]+)\}",
+            spec_ls_fields - {"audio_rate"},
+        ),
+    ):
+        body = re.search(pat, (ROOT / rel).read_text(encoding="utf-8"), re.S)
+        assert body is not None, f"LiveState struct not found in {rel}"
+        for field in required_ls:
+            assert re.search(rf"\b{field}\b", body.group(1)), f"{rel}: LiveState missing field {field}"
 
     probe_ids: set[str] = set()
     for probe in data["rust_client_probes"]:
@@ -1312,3 +1359,122 @@ def test_pending_tracker_binds_divergence_reasons_and_rejects_unrelated_exceptio
     empty_tracker = PendingTracker({"schema": 1, "about": ["empty"], "cases": []}, {"keys_cases_win32"})
     empty_tracker.record("keys_cases_win32", "aligned_case", None)
     empty_tracker.assert_clean()
+
+
+def test_structured_error_feedback_contract_and_no_macos_prose_rewriting():
+    """CAP-UX-02 / A8: Brain emits structured Error/LiveState fields; macOS retires prose-substring rewriting."""
+    from freefall.server.session import (
+        Session,
+        classify_error_category,
+        classify_live_error,
+        is_non_terminal_error_code,
+    )
+
+    fb = _load_json("error_feedback_cases.json")
+    spec_cats = set(SPEC["$defs"]["Error"]["properties"]["category"]["enum"])
+    assert set(fb["categories"]) == spec_cats
+    err_validator = Draft202012Validator({"$defs": SPEC["$defs"], "$ref": "#/$defs/Error"})
+
+    seen_ids: set[str] = set()
+    for case in fb["cases"]:
+        cid = case["id"]
+        assert cid not in seen_ids, f"duplicate error_feedback_cases id {cid}"
+        seen_ids.add(cid)
+        ev = case["event"]
+        errs = list(err_validator.iter_errors(ev))
+        assert not errs, f"{cid}: invalid Error fixture: {errs}"
+        if ev.get("terminal") is None:
+            assert is_non_terminal_error_code(ev["code"]) is (
+                not case["expect_show"] and not case["expect_buffer"]
+            ), cid
+
+    # Brain helper categorizes errors structurally across languages/codes.
+    assert classify_error_category("insufficient_credits", "") == "credits"
+    assert classify_error_category("auth_expired", "") == "auth"
+    assert classify_error_category("missing_key", "") == "config"
+    assert classify_error_category("accessibility", "") == "permission"
+    assert classify_error_category("screen_unavailable", "") == "permission"
+    assert classify_error_category("audio", "") == "voice"
+    assert classify_error_category("timeout", "") == "network"
+    assert classify_error_category("task", "HTTP 402 payment required") == "credits"
+    assert classify_error_category("task", "HTTP 401 unauthorized") == "auth"
+    assert classify_error_category("task", "千问 API 密钥无效或已过期，请检查密钥设置。") == "auth"
+    assert classify_error_category("task", "所选千问实时模型不存在或未开通，请检查模型名称。") == "config"
+    assert classify_error_category("task", "所选千问实时模型不可用，请检查模型配置。") == "config"
+    assert classify_live_error("所选千问实时模型不存在或未开通，请检查模型名称。") == ("invalid_model", "config")
+    assert classify_error_category("audio", "锐识积分不足，请充值后重试。") == "credits"
+    assert classify_error_category("audio", "锐识登录已过期，请重新登录。") == "auth"
+    assert classify_error_category("audio", "锐识账号暂无语音权限，请检查账号状态。") == "auth"
+    assert classify_error_category("audio", "语音服务鉴权失败（HTTP 401），请检查密钥。") == "auth"
+    assert classify_error_category("audio", "No speech heard") == "voice"
+    assert classify_error_category("task", "Worker pid 44000 crashed") == "task"
+    assert classify_live_error("Worker pid 44000 disconnected") == ("live_error", "network")
+    assert classify_error_category("stopped", "Task stopped: command failed or denied") == "task"
+
+    # Brain helper classifies real fatal & transient live.state startup/disconnect errors structurally.
+    assert classify_live_error("WebSocket close 4402") == ("insufficient_credits", "credits")
+    assert classify_live_error("Seed-Realtime connection refused (HTTP 402)") == ("insufficient_credits", "credits")
+    assert classify_live_error("WebSocket close 4403") == ("forbidden", "auth")
+    assert classify_live_error("HTTP 403 Forbidden") == ("forbidden", "auth")
+    assert classify_live_error("请确认锐识账号已开通千问实时语音。") == ("forbidden", "auth")
+    assert classify_live_error("锐识实时语音未开通") == ("forbidden", "auth")
+    assert classify_live_error("当前千问 API 密钥无权访问所选实时模型，请检查模型权限。") == ("forbidden", "auth")
+    assert classify_live_error("千问 API 密钥无效或已过期，请检查密钥设置。") == ("auth_expired", "auth")
+    assert classify_live_error("no Qwen API key (set DASHSCOPE_API_KEY)") == ("missing_key", "config")
+    assert classify_live_error("所选千问实时模型不可用，请检查模型配置。") == ("invalid_model", "config")
+    assert classify_live_error("千问实时请求参数无效，请检查模型配置。") == ("invalid_model", "config")
+    assert classify_live_error("InvalidApiKey") == ("auth_expired", "auth")
+    assert classify_live_error("Arrearage") == ("insufficient_credits", "credits")
+    assert classify_live_error("DataInspectionFailed") == ("content_filter", "safety")
+    assert classify_live_error("WebSocket close 4422") == ("content_filter", "safety")
+    assert classify_live_error("WebSocket close 4429") == ("rate_limited", "network")
+    assert classify_live_error("锐识实时连接过多，请关闭其他监听后重试。") == ("rate_limited", "network")
+    assert classify_live_error("千问实时请求过于频繁或并发超限，请稍后重试。") == ("rate_limited", "network")
+    assert classify_live_error("another_stardive: only the app that started it") == ("another_stardive", "auth")
+    assert classify_live_error("realtime_timeout") == ("realtime_timeout", "network")
+    assert classify_live_error("live session closed") == ("live_closed", "network")
+
+    # Live Session.emit enriches error and live.state frames and sanitizes None/invalid values.
+    sent: list[dict] = []
+
+    class _CaptureWS:
+        async def send(self, raw):
+            sent.append(json.loads(raw))
+
+    async def _exercise():
+        s = Session(Config(provider="fake:demo", decider="fake", stt="off"), _CaptureWS())
+        await s.emit("error", code="task", message="Something failed")
+        await s.emit("error", code="step_failed", message="Retrying")
+        await s.emit("error", code="insufficient_credits", message="out of credits", task_id=9)
+        await s.emit("live.state", on=False, provider="raixis-realtime:qwen", error="WebSocket close 4402")
+        await s.emit("error", code="task", message="Sanitize None", terminal=None, task_id=None, category="bogus")
+        await s.emit(
+            "live.state",
+            on=False,
+            provider="raixis-realtime:qwen",
+            error="HTTP 403 Forbidden",
+            error_code=None,
+            error_category="bogus",
+        )
+
+    asyncio.run(_exercise())
+    assert len(sent) == 6
+    assert sent[0]["data"]["terminal"] is True and sent[0]["data"]["category"] == "task"
+    assert sent[1]["data"]["terminal"] is False and sent[1]["data"]["category"] == "task"
+    assert sent[2]["data"]["terminal"] is True and sent[2]["data"]["category"] == "credits"
+    assert sent[2]["data"]["task_id"] == 9
+    assert sent[3]["data"]["error_code"] == "insufficient_credits"
+    assert sent[3]["data"]["error_category"] == "credits"
+    assert sent[4]["data"]["terminal"] is True and sent[4]["data"]["category"] == "task"
+    assert "task_id" not in sent[4]["data"]
+    assert sent[5]["data"]["error_code"] == "forbidden"
+    assert sent[5]["data"]["error_category"] == "auth"
+    spec_validator = Draft202012Validator(SPEC)
+    for frame in sent:
+        assert not list(spec_validator.iter_errors(frame)), frame
+
+    # macOS retires prose-substring rewriting helpers (symmetric with Windows retiring classifyProblem/friendly_problem).
+    companion_swift = (ROOT / "app/Sources/FreefallCore/CompanionNotice.swift").read_text(encoding="utf-8")
+    app_state_swift = (ROOT / "app/Sources/FreefallApp/AppState.swift").read_text(encoding="utf-8")
+    assert "func taskFeedback(" not in companion_swift, "CompanionNotice.taskFeedback must be retired (A8)"
+    assert "func localizeLiveError(" not in app_state_swift, "AppState.localizeLiveError must be retired (A8)"
