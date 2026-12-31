@@ -415,18 +415,23 @@ def test_timing_files_run_alone_once_and_still_block_ci(tmp_path, monkeypatch, f
     tests = tmp_path / "tests"
     tests.mkdir()
     timing = tests / "test_lane_c_write_latency.py"
-    growth = tests / "test_gate_backtracking.py"
+    observed = [
+        tests / "test_gate_backtracking.py",
+        tests / "test_configurable_token_limit.py",
+        tests / "test_realtime_inspect_roi.py",
+        tests / "test_fastbrain_post_wait_and_roi.py",
+    ]
     other = tests / "test_lane_c_readonly_and_memory.py"
-    for path in [timing, growth, other]:
+    for path in [timing, *observed, other]:
         path.touch()
     seen = []
 
     def record(idx, files, **kwargs):
-        assert files == [[timing], [growth], [other]][idx - 1]
+        assert files == [[timing], observed, [other]][idx - 1]
         if idx == 1:
             assert kwargs["coverage_dir"] is None
         else:
-            assert seen == [[timing], [growth]][: idx - 1]
+            assert seen == [[timing], observed][: idx - 1]
             assert kwargs["coverage_dir"] == tmp_path / "cov"
             (kwargs["coverage_dir"] / f".coverage.shard{idx}").write_bytes(b"covered")
         seen.append(files)
@@ -442,7 +447,7 @@ def test_timing_files_run_alone_once_and_still_block_ci(tmp_path, monkeypatch, f
     monkeypatch.setattr(runner.subprocess, "run", report)
     args = ["--workers", "4", "--coverage", "--coverage-dir", str(tmp_path / "cov")]
     assert runner.main(args) == int(failed_shard is not None)
-    assert seen == [[timing], [growth], [other]]
+    assert seen == [[timing], observed, [other]]
     if failed_shard is not None:
         assert not reports
     else:

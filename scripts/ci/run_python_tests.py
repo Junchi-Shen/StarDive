@@ -144,12 +144,21 @@ def main(argv: list[str] | None = None) -> int:
     # gate once before both. The ordinary integrity test exercises the
     # identical 25-frame workload with line coverage enabled.
     timing = ROOT / "tests" / "test_lane_c_write_latency.py"
-    # Growth comparisons also depend on runner speed. Give that file a
-    # separate slot before parallel work, keeping its line coverage intact.
-    growth = ROOT / "tests" / "test_gate_backtracking.py"
-    isolated = [p for p in (timing, growth) if p in files]
-    parallel = partition_files([p for p in files if p not in isolated], args.workers)
-    shards = [[p] for p in isolated] + parallel
+    # CPU contention can distort growth comparisons, expire the simulated
+    # desktop between observations, or delay a scheduled repaint. Keep the
+    # real deadlines and normal coverage, but run these files serially.
+    observations = [
+        ROOT / "tests" / "test_gate_backtracking.py",
+        ROOT / "tests" / "test_configurable_token_limit.py",
+        ROOT / "tests" / "test_realtime_inspect_roi.py",
+        ROOT / "tests" / "test_fastbrain_post_wait_and_roi.py",
+    ]
+    observed = [p for p in observations if p in files]
+    isolated = [[timing]] if timing in files else []
+    if observed:
+        isolated.append(observed)
+    parallel = partition_files([p for p in files if p != timing and p not in observed], args.workers)
+    shards = isolated + parallel
     args.basetemp.mkdir(parents=True, exist_ok=True)
     cov_dir: Path | None = None
     if args.coverage:
@@ -173,8 +182,8 @@ def main(argv: list[str] | None = None) -> int:
             no_trace = shard == [timing]
             if no_trace:
                 print("  [latency] isolated, without line tracing, 2 ms maximum", flush=True)
-            elif shard == [growth]:
-                print("  [growth] isolated before parallel workers", flush=True)
+            elif shard == observed:
+                print(f"  [timing] {len(shard)} file(s) before parallel workers", flush=True)
             future = pool.submit(
                 _run_shard,
                 idx,
