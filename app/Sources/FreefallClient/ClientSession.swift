@@ -28,6 +28,9 @@ public struct SessionConfig {
     public var confirmations = true
     public var seedDirect = false
     public var seedJev = false
+    /// Local owner desktop app opts in to `app.quit` so the brain can quit StarDive
+    /// after explicit user confirmation. Always false for CLI / headless / remote brains.
+    public var allowsAppQuit = false
     /// How long the confirmation pill waits before answering no. The brain's
     /// countdown is a backstop (it keeps the request open longer); Settings
     /// picks this shorter one. 10 matches the old hard cap.
@@ -119,6 +122,8 @@ public struct SessionEvents {
     public var uiSurface: (UISurface) -> Void = { _ in }
     /// Explicit micro-surface close signal (`ui.surface.close`).
     public var uiSurfaceClose: (UISurfaceClose) -> Void = { _ in }
+    /// Brain-requested self-quit after explicit user confirmation (`app.quit`).
+    public var appQuit: (AppQuitEvent) -> Void = { _ in }
     public var confirmationAnswered: (String, Bool) -> Void = { _, _ in }
     public var commandBegan: (WireCommand) -> Void = { _ in }
     public var commandDone: (WireCommand, ExecOutcome) -> Void = { _, _ in }
@@ -396,10 +401,36 @@ public final class ClientSession {
         let isFocusKey: Bool
         let createdAt: Double
     }
+    private struct Gate3AnimatedTargetMemo: Sendable {
+        let point: CGPoint
+        let frameSeq: UInt32
+        let surface: UUID
+        let generation: UUID
+        let recipient: ProcessIdentity
+        let snapshot: AXTargetSnapshot
+        let recordedAt: Double
+    }
+    private static let animatedGate3MaxDistancePt: Double = 24.0
+    private static let animatedGate3TTL: Double = 5.0
+    private static let animatedGate3ExcludedRoles: Set<String> = [
+        "AXWebArea", "AXScrollArea", "AXWindow", "AXApplication", "Document", "Pane", "Window",
+    ]
+    private static func isEligibleAnimatedGate3Target(_ snap: AXTargetSnapshot) -> Bool {
+        guard !animatedGate3ExcludedRoles.contains(snap.role) else { return false }
+        guard !LocalAXGuard.isGenericOrEmpty(snap, forReturnSubmit: false) else { return false }
+        guard LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: false) == nil else { return false }
+        return true
+    }
+
     private var _pendingConfirmApproval: PendingConfirmApproval?
     private var pendingConfirmApproval: PendingConfirmApproval? {
         get { generationLock.withLock { _pendingConfirmApproval } }
         set { generationLock.withLock { _pendingConfirmApproval = newValue } }
+    }
+    private var _gate3AnimatedMemo: Gate3AnimatedTargetMemo?
+    private var gate3AnimatedMemo: Gate3AnimatedTargetMemo? {
+        get { generationLock.withLock { _gate3AnimatedMemo } }
+        set { generationLock.withLock { _gate3AnimatedMemo = newValue } }
     }
 
     var readClickOutcome: (CGPoint) -> AXReadOutcome = LocalAXGuard.systemAXReadOutcome
@@ -490,6 +521,7 @@ public final class ClientSession {
         if config.captureEnabled { c += ["frame.inspect", "frame.inspect.region", "frame.inspect.id", "vision.tile_grid"] }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
+        if config.allowsAppQuit && config.ownerToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { c.append("app.quit") }
         if overlay != nil {
             c.append("draw")
             c.append("ink.norm1000")
@@ -573,7 +605,7 @@ public final class ClientSession {
     }
 
     func receiveMedia(_ frame: MediaFrame) {
-        guard mayTalk, frame.kind == .voice, !liveBlocked, seedReply != .manual, seedReply != .playbackCanceled,
+        guard mayTalk, frame.kind == .voice, !liveBlocked, !appQuitPending, seedReply != .manual, seedReply != .playbackCanceled,
               live != nil, !stardive, speakLive, !stopped,
               overlay?.model.confirm?.voice != true else { return }
         if seedLive {
@@ -729,6 +761,7 @@ public final class ClientSession {
     }
 
     func endDisplaySharing(_ code: String) {
+        logger.log(.capture, level: .warning, "display sharing ended reason=\(code)")
         clearFrameHistory()
         events.log("capture: " + code)
         close()
@@ -755,6 +788,7 @@ public final class ClientSession {
         generationLock.withLock {
             _surfaceEpoch = epoch
             _pendingConfirmApproval = nil
+            _gate3AnimatedMemo = nil
         }
         if stardive { overlay?.model.clearInk() }
     }
@@ -781,6 +815,8 @@ public final class ClientSession {
                         // late frame and let captureStopped + screensWoke recover.
                         return
                     } else {
+                        self.logger.log(.capture, level: .warning,
+                                        "frame rejected: shared display mismatch frame_display=\(f.display.id) expected_display=\(source.options.displayID)")
                         self.endDisplaySharing("display_changed")
                     }
                     return
@@ -833,6 +869,8 @@ public final class ClientSession {
     /// `close()` ran. Unlike `stopped`, which the user's Stop and Escape set
     /// too, it never clears.
     private var closed = false
+    /// Prevents duplicate in-flight `app.quit` delivery if back-to-back wire frames arrive.
+    private var appQuitPending = false
 
     /// Restarts since the system stopped capture, until a frame gets through;
     /// sets the next one's delay.
@@ -1112,16 +1150,21 @@ public final class ClientSession {
         logger.log(.capture, level: .error,
                    "capture start failed domain=\(cause.domain) code=\(cause.code) permitted=\(permitted) restarts=\(captureRestarts) interruption=\(interruption?.sharingCode ?? "none")")
         events.log("capture failed: \(cause.domain) (\(cause.code))")
-        if captureRestarts > 0, permitted, !closed {
-            // Restarting after a system stop: the display may sleep or not be
-            // back yet. Try again instead of reporting what the user cannot
-            // fix, and report only after about a minute of tries.
+        if interruption == nil, permitted, !closed {
+            let initialStart = captureRestarts == 0
+            // Restarting after a system stop or a transient start failure: the
+            // display may sleep or not be back yet. Try again automatically,
+            // and suppress mid-session restart banners until about a minute of
+            // tries while still reporting an initial start failure immediately.
             if screensAsleep {
+                captureRestarts = max(captureRestarts, 1)
                 events.log("capture: waiting for the displays to wake")
                 return
             }
-            scheduleCaptureRestart(of: source, why: "capture: restart failed")
-            guard captureRestarts > 6 else { return }
+            scheduleCaptureRestart(of: source, why: initialStart ? "capture: start failed" : "capture: restart failed")
+            if !initialStart {
+                guard captureRestarts > 6 else { return }
+            }
         }
         // Avoid repeating identical capture-start failure banners across retries.
         guard lastCaptureFailure != message else { return }
@@ -1833,9 +1876,11 @@ public final class ClientSession {
         if why != nil { permissionFrames.reset(at: clock.now()) }
         framesHeld = why.map { ($0, since) }
         if let why {
+            logger.log(.capture, level: .warning, "frames held reason=\(why)")
             events.log("frames held for \(Int(clock.now() - since)) s: \(why.rawValue)")
             overlay?.model.showError(CompanionNotice.screenHold(why.rawValue).short)
         } else {
+            logger.log(.capture, level: .info, "frames hold cleared")
             events.log("frames flow again")
         }
         reports.last = nil  // report the change now
@@ -1975,6 +2020,7 @@ public final class ClientSession {
                 events.label(l)
             }
         case EventType.commands:
+            guard !appQuitPending else { return }
             if let c = try? env.payload(CommandsEvent.self) {
                 let prepared: [WireCommand] = c.cmds.map { cmd in
                     var w = cmd
@@ -2033,26 +2079,46 @@ public final class ClientSession {
             }
         case EventType.confirmRequest:
             readingAnswerID = nil
-            guard !takeoverPending || canAskManuallyAfterInterrupt else { return }
+            guard !appQuitPending, !takeoverPending || canAskManuallyAfterInterrupt else { return }
             if let r = try? env.payload(ConfirmRequest.self) { confirm(r) }
         case EventType.inkDraw:
-            guard !liveBlocked else { return }
+            guard !appQuitPending, !liveBlocked else { return }
             if let i = try? env.payload(InkDraw.self) { ink(i) }
         case EventType.say:
             readingAnswerID = nil
-            guard !liveBlocked else { return }
+            guard !appQuitPending, !liveBlocked else { return }
             if let s = try? env.payload(SayEvent.self) {
                 say(s.text, question: s.kind == "question", options: s.options ?? [])
             }
         case EventType.uiSurface:
             readingAnswerID = nil
-            guard !liveBlocked else { return }
+            guard !appQuitPending, !liveBlocked else { return }
             if let surface = try? env.payload(UISurface.self) {
                 DispatchQueue.main.async { [weak self] in self?.events.uiSurface(surface) }
             }
         case EventType.uiSurfaceClose:
             if let close = try? env.payload(UISurfaceClose.self) {
                 DispatchQueue.main.async { [weak self] in self?.events.uiSurfaceClose(close) }
+            }
+        case EventType.appQuit:
+            guard config.allowsAppQuit, !closed, !stopped, !screensAsleep, !takeoverPending,
+                  !finalReviewGate.inTakeoverCooldown(at: clock.now()),
+                  !appQuitPending,
+                  brainVerified, expectedBrainProof != nil,
+                  config.ownerToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else { return }
+            guard let quit = try? env.payload(AppQuitEvent.self),
+                  quit.reason == nil || quit.reason == "user_request" else { return }
+            appQuitPending = true
+            stopSpeaking()
+            flushVoice()
+            halt(nack: nil)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                defer { self.appQuitPending = false }
+                guard !self.closed, !self.stopped, !self.screensAsleep,
+                      !self.takeoverPending,
+                      !self.finalReviewGate.inTakeoverCooldown(at: self.clock.now()) else { return }
+                self.events.appQuit(quit)
             }
         case EventType.taskUpdated:
             readingAnswerID = nil
@@ -2237,6 +2303,7 @@ public final class ClientSession {
                     // Invalidate old captures now and advance the epoch floor when
                     // the activity carries an explicit epoch (1:1 with Rust session.rs).
                     pendingConfirmApproval = nil
+                    gate3AnimatedMemo = nil
                     finalReviewGate.recordInterrupt(at: clock.now(), advanceEpoch: false)
                     if let ep = a.epoch, ep >= 0 && ep < Int.max {
                         _ = finalReviewGate.checkTemporalAndEpoch(
@@ -2353,6 +2420,7 @@ public final class ClientSession {
     func confirm(_ r: ConfirmRequest) {
         // A new question supersedes the previous action, including a pending direct handoff.
         pendingConfirmApproval = nil
+        gate3AnimatedMemo = nil
         if let previous = overlay?.model.confirm, previous.id != r.confirm_id {
             overlay?.model.answerConfirm(false)
         }
@@ -2718,7 +2786,8 @@ public final class ClientSession {
     private enum LiveTargetState {
         case unchanged
         case moderateHoverHighlight
-        case mutated
+        case pixelMutated
+        case invalidFrame
     }
 
     private static func liveTargetsUnchanged(_ command: Command, since seq: UInt32,
@@ -2731,7 +2800,7 @@ public final class ClientSession {
     private static func liveTargetsState(_ command: Command, since seq: UInt32,
                                          mapping: Mapping, history: FrameHistory,
                                          afterMove: Bool, strictHover: Bool = false) -> LiveTargetState {
-        guard let point = command.point else { return .mutated }
+        guard let point = command.point else { return .invalidFrame }
         var targets = [point]
         if case .drag(_, _, let x, let y, let waypoints) = command {
             for wp in waypoints { targets.append((wp.x, wp.y)) }
@@ -2741,20 +2810,20 @@ public final class ClientSession {
         let dropMatchesStart = isDrag && targets.dropFirst().contains(where: { $0 == point })
         let entries = history.entries
         guard let first = entries.firstIndex(where: { $0.seq == seq }),
-              mapping.shotW > 0, mapping.shotH > 0 else { return .mutated }
+              mapping.shotW > 0, mapping.shotH > 0 else { return .invalidFrame }
         let radius = FinalReviewGate.defaultROIPatchRadius
         var sawModerateHover = false
         for index in entries.indices.dropFirst(first + 1) {
             let entry = entries[index]
             guard entry.display == nil || entry.display == mapping.display,
-                  let r = entry.changedRect else { return .mutated }
+                  let r = entry.changedRect else { return .invalidFrame }
             if r.isEmpty { continue }
-            guard r.count == 4 else { return .mutated }
+            guard r.count == 4 else { return .invalidFrame }
             let changed = CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
             let sameSurface = entry.display == mapping.display
             let sx = Double(entry.grid?.width ?? mapping.shotW) / Double(mapping.shotW)
             let sy = Double(entry.grid?.height ?? mapping.shotH) / Double(mapping.shotH)
-            if !sameSurface && (sx != 1 || sy != 1) { return .mutated }
+            if !sameSurface && (sx != 1 || sy != 1) { return .invalidFrame }
             // Filter by the entire patch in the incoming frame's coordinate
             // space. Never use the drag source as evidence for the drop site.
             let area = changed.insetBy(dx: -ceil(Double(radius) * sx), dy: -ceil(Double(radius) * sy))
@@ -2762,11 +2831,11 @@ public final class ClientSession {
                 guard area.contains(CGPoint(x: Double(target.x) * sx, y: Double(target.y) * sy)) else { continue }
                 guard let current = entry.grid, let base = entries[first].grid,
                       base.width == mapping.shotW, base.height == mapping.shotH,
-                      (0..<base.width).contains(target.x), (0..<base.height).contains(target.y) else { return .mutated }
+                      (0..<base.width).contains(target.x), (0..<base.height).contains(target.y) else { return .invalidFrame }
                 // Check both accumulated drift and single-frame changes. The
                 // first transition has just one reference.
                 for ref in index == first + 1 ? [first] : [first, index - 1] {
-                    guard let grid = entries[ref].grid else { return .mutated }
+                    guard let grid = entries[ref].grid else { return .invalidFrame }
                     let location = (target.x * grid.width / base.width, target.y * grid.height / base.height)
                     let scaledRadius = max(1, (radius * grid.width + base.width - 1) / base.width,
                                            (radius * grid.height + base.height - 1) / base.height)
@@ -2785,7 +2854,7 @@ public final class ClientSession {
                                   lumaThreshold: Self.hoverLumaThreshold, allowCaretBlink: !isDrag,
                                   allowScaledSameSurface: allowScaled
                               ) else {
-                            return .mutated
+                            return .pixelMutated
                         }
                         sawModerateHover = true
                     }
@@ -3203,7 +3272,15 @@ public final class ClientSession {
                 if backend.mode == .drive, allPointerPoints.contains(where: { backend.hitsOwnFloatingWindow($0) }) {
                     self.onMainIfCurrent(ticket) { session in
                         session.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
-                        session.finish(cmd, ExecOutcome(ok: false, error: "off_target_window", via: "none"))
+                        session.finish(
+                            cmd,
+                            ExecOutcome(
+                                ok: false,
+                                error: "off_target_window",
+                                via: "none",
+                                observed: ["posted": "0", "reason": "own_floating_window"]
+                            )
+                        )
                     }
                     return
                 }
@@ -3274,41 +3351,93 @@ public final class ClientSession {
             // frame, so pre-pause caret blinks are unaffected while mouseMove->mouseDown hover hijacks are caught.
             let validatePatch = checkPatch || (requireSharedSurfaceGuard && directPixels)
             let strictHover = wasApproved || cmd.sensitive_intent == true || failClosedOnAXFailure
+            let isSimpleClickForAnimatedGate3: Bool = {
+                switch command {
+                case .click, .double: return true
+                default: return false
+                }
+            }()
             var checkedSeq: UInt32?
-            func patchIsCurrent(afterMove: Bool = false) -> Bool {
-                guard validatePatch else { return true }
-                guard let seq = cmd.frame_seq, let mapping else { return false }
+            func evaluatePatchState(afterMove: Bool = false) -> LiveTargetState {
+                guard validatePatch else { return .unchanged }
+                guard let seq = cmd.frame_seq, let mapping else { return .invalidFrame }
                 let snapshot = self.history
-                guard let last = snapshot.latest?.seq else { return false }
-                if checkedSeq == last { return true }
+                guard let last = snapshot.latest?.seq else { return .invalidFrame }
+                if checkedSeq == last { return .unchanged }
                 switch Self.liveTargetsState(command, since: seq, mapping: mapping,
                                              history: snapshot, afterMove: afterMove,
                                              strictHover: strictHover) {
                 case .unchanged:
                     checkedSeq = last
-                    return true
+                    return .unchanged
                 case .moderateHoverHighlight:
-                    guard let point, let preMoveTarget = target else { return false }
+                    guard let point, let preMoveTarget = target else { return .pixelMutated }
                     let postHover = inspectPointer(point)
                     guard !postHover.isFailure, let postTarget = postHover.snapshot, postTarget == preMoveTarget else {
-                        return false
+                        return .pixelMutated
                     }
                     guard self.generation == ticket, !self.hasPendingTakeoverStop,
-                          self.surfaceEpoch == surface || !needsView else { return false }
-                    if recipient != nil && reviewRecipient() != recipient { return false }
+                          self.surfaceEpoch == surface || !needsView else { return .invalidFrame }
+                    if recipient != nil && reviewRecipient() != recipient { return .invalidFrame }
                     let afterSnapshot = self.history
-                    guard let afterLast = afterSnapshot.latest?.seq else { return false }
+                    guard let afterLast = afterSnapshot.latest?.seq else { return .invalidFrame }
                     if afterLast != last {
                         let recheck = Self.liveTargetsState(command, since: seq, mapping: mapping,
                                                             history: afterSnapshot, afterMove: afterMove,
                                                             strictHover: strictHover)
-                        guard recheck != .mutated else { return false }
+                        guard recheck != .pixelMutated && recheck != .invalidFrame else { return recheck }
                     }
                     checkedSeq = afterLast
+                    return .moderateHoverHighlight
+                case .pixelMutated:
+                    return .pixelMutated
+                case .invalidFrame:
+                    return .invalidFrame
+                }
+            }
+            var allowAnimatedGate3Retry = false
+            func passesPreDispatchGate3() -> Bool {
+                let state = evaluatePatchState(afterMove: false)
+                if state == .unchanged || state == .moderateHoverHighlight {
+                    self.gate3AnimatedMemo = nil
                     return true
-                case .mutated:
+                }
+                if state == .pixelMutated,
+                   isSimpleClickForAnimatedGate3,
+                   !strictHover,
+                   !axOutcome.isFailure,
+                   let point,
+                   let seq = cmd.frame_seq,
+                   let recipient,
+                   let snap = target,
+                   Self.isEligibleAnimatedGate3Target(snap) {
+                    let now = self.clock.now()
+                    if let memo = self.gate3AnimatedMemo,
+                       memo.generation == ticket,
+                       memo.surface == surface,
+                       seq > memo.frameSeq,
+                       hypot(point.x - memo.point.x, point.y - memo.point.y) <= Self.animatedGate3MaxDistancePt,
+                       now >= memo.recordedAt,
+                       now - memo.recordedAt <= Self.animatedGate3TTL,
+                       memo.recipient == recipient,
+                       memo.snapshot == snap {
+                        self.gate3AnimatedMemo = nil
+                        allowAnimatedGate3Retry = true
+                        return true
+                    }
+                    self.gate3AnimatedMemo = Gate3AnimatedTargetMemo(
+                        point: point,
+                        frameSeq: seq,
+                        surface: surface,
+                        generation: ticket,
+                        recipient: recipient,
+                        snapshot: snap,
+                        recordedAt: now
+                    )
                     return false
                 }
+                self.gate3AnimatedMemo = nil
+                return false
             }
             func requireConfirm(summary: String, refusalError: String = "local_ax_guard_cancelled",
                                 snapshot: AXTargetSnapshot?) {
@@ -3369,7 +3498,7 @@ public final class ClientSession {
                 (wasApproved && approvedSnapshot != nil && target != approvedSnapshot)) {
                 self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
-            } else if !patchIsCurrent() {
+            } else if !passesPreDispatchGate3() {
                 self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if (reviewFocusKey || keyChordRisk != nil || sendChordRisk != nil) && (self.surfaceEpoch != surface ||
@@ -3461,9 +3590,26 @@ public final class ClientSession {
                         // Discovery itself can outlive the original receiver.
                         if recipient != nil && reviewRecipient() != recipient { return "stale_target" }
                         let afterMove = movesBeforePress && backend.postedCount == postedBefore + 1
-                        if !patchIsCurrent(afterMove: afterMove) {
-                            self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
-                            return "stale_target"
+                        let postState = evaluatePatchState(afterMove: afterMove)
+                        if postState != .unchanged && postState != .moderateHoverHighlight {
+                            let animatedStillValid: Bool = {
+                                guard allowAnimatedGate3Retry, postState == .pixelMutated,
+                                      let point, let expectedRecipient = recipient, let expectedSnap = target else {
+                                    return false
+                                }
+                                guard self.generation == ticket, !self.hasPendingTakeoverStop,
+                                      self.surfaceEpoch == surface || !needsView,
+                                      reviewRecipient() == expectedRecipient else { return false }
+                                let postAX = inspectPointer(point)
+                                guard !postAX.isFailure, let postSnap = postAX.snapshot,
+                                      postSnap == expectedSnap,
+                                      Self.isEligibleAnimatedGate3Target(postSnap) else { return false }
+                                return true
+                            }()
+                            if !animatedStillValid {
+                                self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
+                                return "stale_target"
+                            }
                         }
                     }
                     return self.finalReviewGate.checkTemporalAndEpoch(
@@ -4042,6 +4188,7 @@ public final class ClientSession {
         if !preservePendingConfirm || scope != nil {
             pendingConfirmApproval = nil
         }
+        gate3AnimatedMemo = nil
         readingAnswerID = nil
         reports.discardRead()
         screenDirectory = nil

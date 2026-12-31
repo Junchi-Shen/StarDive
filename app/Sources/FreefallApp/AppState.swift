@@ -755,6 +755,37 @@ final class AppState: ObservableObject {
         return candidates.contains(text)
     }
 
+    static func isCaptureIssueOverlayLabel(_ text: String, issue: String) -> Bool {
+        let notice = CompanionNotice.error(code: "capture_start", message: issue)
+        let candidates: Set<String> = [
+            CompanionNotice.fit(issue),
+            CompanionNotice.fit(notice.short),
+            CompanionNotice.fit(tr("屏幕采集已停止", "Screen capture stopped")),
+        ]
+        return candidates.contains(text)
+    }
+
+    private func clearRecoveredCaptureIssue(_ issue: String) {
+        arkCaptureIssue = nil
+        let trimmed = issue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let notice = CompanionNotice.error(code: "capture_start", message: trimmed)
+        if answerIsProblem,
+           answer?.hasPrefix(trimmed) == true || answer == notice.full {
+            answer = nil
+            answerIsProblem = false
+            if problemPane == .privacy { problemPane = nil }
+        }
+        if barDetail == issue || barDetail == trimmed || barDetail == notice.short {
+            barDetail = ""
+        }
+        let model = overlay.model
+        if model.state == .error, model.confirm == nil,
+           Self.isCaptureIssueOverlayLabel(model.labelText, issue: trimmed) {
+            model.set(state: live ? .listening : .idle)
+        }
+    }
+
     var problemDescription: String? {
         if showingAccessibilityHold {
             let access = ControlPermission.displayName()
@@ -2821,6 +2852,9 @@ final class AppState: ObservableObject {
         configureShare(&cfg)
         cfg.confirmations = confirmRisky
         configureLiveCapabilities(&cfg)
+        cfg.allowsAppQuit =
+            (cfg.ownerToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            && !quietSessions && !firstLook && demo != .running
         cfg.confirmCountdown = confirmationWait
         cfg.pointerTolerance = pointerTolerance
         cfg.takeoverCooldownSeconds = 0.45
@@ -2977,17 +3011,22 @@ final class AppState: ObservableObject {
                    Self.isAccessibilityHoldOverlayLabel(model.labelText) {
                     model.set(state: self.live ? .listening : .idle)
                 }
+                if self.arkFrameReady, let issue = self.arkCaptureIssue, !self.screenCaptureRefused {
+                    self.clearRecoveredCaptureIssue(issue)
+                }
             }
             guard self.usesSeedModel, !self.arkFrameReady else { return }
             self.arkFrameReady = true
             if self.barDetail == "画面就绪后，请再次开启麦克风。" || self.barDetail == "画面尚未就绪，请稍后再按住说话。" {
-                if self.answerIsProblem && self.answer == self.barDetail { self.answer = nil }
+                if self.answerIsProblem && self.answer == self.barDetail {
+                    self.answer = nil
+                    self.answerIsProblem = false
+                }
                 self.barDetail = ""
             }
-            if self.answerIsProblem, let issue = self.arkCaptureIssue, self.answer?.hasPrefix(issue) == true {
-                self.answer = nil
+            if let issue = self.arkCaptureIssue, !self.screenCaptureRefused {
+                self.clearRecoveredCaptureIssue(issue)
             }
-            self.arkCaptureIssue = nil
             guard self.disclosureAccepted else { return }
             self.resumeLiveStart()
             let requests = self.pendingText
@@ -3181,6 +3220,14 @@ final class AppState: ObservableObject {
         s.events.uiSurfaceClose = { [weak self, weak s] close in
             guard let self, let s, self.session === s else { return }
             self.surfaceStore.close(close)
+        }
+        s.events.appQuit = { [weak self, weak s] _ in
+            guard let self, let s, self.session === s else { return }
+            guard !self.quietSessions, !self.firstLook, self.demo != .running else { return }
+            self.answer = nil
+            self.questionOptions = []
+            self.answerIsProblem = false
+            self.quitApp()
         }
         // Live text is cumulative. Keep it visible in the answer card even when
         // playback is disabled or the mic was paused while a task finishes,
@@ -3386,7 +3433,7 @@ final class AppState: ObservableObject {
             refreshRaixisAccount(showError: false)
         }
         if usesSeedModel && e.code == "capture_start" {
-            arkCaptureIssue = e.message
+            arkCaptureIssue = decision.notice.full
         }
         if decision.shouldBuffer {
             pendingTaskError = decision
@@ -3513,6 +3560,7 @@ final class AppState: ObservableObject {
         cfg.speech = nil  // silent: no spoken `say`, no Keychain read for a cloud voice
         cfg.speechKey = { nil }
         cfg.onDeviceSpeech = nil
+        cfg.allowsAppQuit = false
         return cfg
     }
 
