@@ -249,6 +249,13 @@ def test_empty_grounding_predictions_are_not_a_success(tmp_path):
 def test_fixed_controls_fail_when_one_expectation_is_wrong(name, monkeypatch, capsys):
     bench = importlib.import_module("scripts.bench_" + name)
     monkeypatch.setattr(sys, "argv", ["bench_" + name + ".py"])
+    if name == "rm_flag_forms":
+        import brain_host
+
+        from freefall import platforms
+
+        brain_host.as_brain_host(monkeypatch, "macos")
+        monkeypatch.setattr(platforms, "local_platform", lambda: pytest.fail("benchmark chose the runner OS"))
     func = "measure" if name == "type_chunks" else "run"
     data = getattr(bench, func)()
     monkeypatch.setattr(bench, func, lambda: data)
@@ -266,6 +273,7 @@ def test_fixed_controls_fail_when_one_expectation_is_wrong(name, monkeypatch, ca
     elif name == "surface_nonfinite":
         data["preset_results"][0]["outcome"] = "raw_exception"
     elif name == "rm_flag_forms":
+        assert data["platform"] == "macos"
         data["results"][0].update(action=None, expect_deny=True)
     else:
         data["results"][0]["selected"] = "unrelated"
