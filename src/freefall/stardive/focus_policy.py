@@ -65,14 +65,16 @@ _MULTILINE_BODY_ROLES = frozenset({"axtextarea", "axwebarea", "document"})
 # "发消息给 林清河" or "Reply to Alice" never false-match).
 _RECIPIENT_ZH_RE = re.compile(r"(?:收件人|抄送|密送|添加收件人|收件邮箱|邮箱地址|邮件地址|联系人(?:输入|框|栏|列表)?)")
 _RECIPIENT_EN_RE = re.compile(
-    r"(?:^\s*(?:to|cc|bcc)(?:\s*[:：]|\s+(?:field|recipients?|address(?:es)?|input|box))?\s*$|"
+    r"(?:^\s*(?:to|cc|bcc)(?:\s*[:：]|(?:[_-]?|\s+)(?:field|address(?:field)?|recipients?|input|box))?\s*$|"
+    r"^\s*recipients?[_-]?field\s*$|"
     r"\b(?:recipients?|add\s+recipients?|email\s+address(?:es)?|send\s+to\s+address)\b)",
     re.I,
 )
 
 # Explicit single-line subject / title fields.
 _SUBJECT_RE = re.compile(
-    r"(?:(?:邮件)?主题|标题|^\s*subject(?:\s*[:：]|\s+(?:line|field|input|box))?\s*$|\bemail\s+subject\b)",
+    r"(?:(?:邮件)?主题|标题|^\s*subject(?:\s*[:：]|(?:[_-]?|\s+)(?:line|field|input|box))?\s*$|"
+    r"^\s*email[_-]?subject\s*$|\bemail\s+subject\b)",
     re.I,
 )
 

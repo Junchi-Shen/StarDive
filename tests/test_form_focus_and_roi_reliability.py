@@ -2137,3 +2137,170 @@ def test_qwen_direct_schedule_goal_injects_time_picker_guidance():
 
     plain_texts = asyncio.run(_run("打开备忘录写一段项目笔记"))
     assert all("分段日期/时间控件" not in t for t in plain_texts)
+
+
+# ---------------------------------------------------------------------------
+# 11. Apple Mail sid=043c2992 regression: semantic field IDs, mid-turn
+#     pre_click_roi premature-type block (even with blank ax_focus title),
+#     and blank-body click recognized via AX focus transition (0 pixel diff)
+# ---------------------------------------------------------------------------
+
+
+def test_semantic_field_ids_and_mid_turn_pre_click_type_and_zero_pixel_focus_transition():
+    assert classify_ax_focus({"role": "AXTextField", "title": "toField"}).kind == "recipient"
+    assert classify_ax_focus({"role": "AXTextField", "title": "cc_field"}).kind == "recipient"
+    assert classify_ax_focus({"role": "AXTextField", "title": "subjectField"}).kind == "subject"
+
+    static_cruise_jpeg = _solid_frame((250, 250, 250), size=(1024, 640))
+    static_roi_jpeg = _solid_frame((250, 250, 250), size=(992, 640))
+
+    class _BlankBodyMailWS:
+        def __init__(self, holder: list[Session | None]) -> None:
+            self.holder = holder
+            self.dispatched: list[str] = []
+            self._step = 0
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            s = self.holder[0]
+            assert s is not None
+            loop = asyncio.get_running_loop()
+            mtype = msg.get("type")
+            if mtype == "frame.request":
+                req = dict(msg.get("data") or {})
+                reg = req.get("region")
+                size = (992, 640) if reg else (1376, 896)
+                img = static_roi_jpeg if reg else _solid_frame((250, 250, 250), size=size)
+                nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                ts = s.clock.now() + 0.01
+                meta: dict = {
+                    "seq": nseq,
+                    "width": size[0],
+                    "height": size[1],
+                    "display": 1,
+                    "scale": 2,
+                    "captured": ts,
+                }
+                if reg:
+                    meta["crop_region"] = [float(v) for v in reg]
+                loop.call_soon(s.media, HEADER.pack(1, ts, nseq) + img)
+                loop.call_soon(
+                    lambda m=meta, t=ts: asyncio.create_task(
+                        s.receive(
+                            json.dumps(
+                                {"type": "media.frame.meta", "id": f"m_{m['seq']}", "session": s.id, "ts": t, "data": m}
+                            )
+                        )
+                    )
+                )
+            elif mtype == "computer.commands":
+                for item in msg["data"]["cmds"]:
+                    line = item["line"]
+                    self.dispatched.append(line)
+                    is_click = line.startswith("click ")
+                    if is_click:
+                        # Clicking the blank white compose body moves AX focus from AXTextField -> AXWebArea
+                        # while leaving the captured frame visually identical (0 pixel diff!).
+                        s.state["ax_focus"] = {"role": "AXWebArea", "title": ""}
+                        s.state_seq = int(getattr(s, "state_seq", 0)) + 1
+                    ack = {
+                        "type": "computer.command.results",
+                        "data": {
+                            "results": [
+                                {
+                                    "cmd_id": item["cmd_id"],
+                                    "ok": True,
+                                    "via": "ax" if line.startswith("type ") else "cg",
+                                    "effect": "verified" if line.startswith("type ") else "dispatched",
+                                }
+                            ]
+                        },
+                    }
+                    loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(json.dumps(a))))
+                    self._step += 1
+
+                    async def _push_post_frame(click_no_diff: bool = is_click, step_n: int = self._step) -> None:
+                        await asyncio.sleep(0.01)
+                        nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                        ts = s.clock.now()
+                        # For the blank-body click, emit an IDENTICAL white JPEG (0 pixel diff).
+                        img = (
+                            static_cruise_jpeg
+                            if click_no_diff
+                            else _solid_frame((220 - step_n * 7, 235, 245), size=(1024, 640))
+                        )
+                        s.media(HEADER.pack(1, ts, nseq) + img)
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "media.frame.meta",
+                                    "id": f"m_{nseq}",
+                                    "session": s.id,
+                                    "ts": ts,
+                                    "data": {
+                                        "seq": nseq,
+                                        "width": 1024,
+                                        "height": 640,
+                                        "display": 1,
+                                        "scale": 2,
+                                        "captured": ts,
+                                    },
+                                }
+                            )
+                        )
+
+                    loop.create_task(_push_post_frame())
+
+    async def run():
+        holder: list[Session | None] = [None]
+        ws = _BlankBodyMailWS(holder)
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        s.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        # Simulate an unlabeled native text field (blank title) as in Apple Mail prior to AXTitleUIElement fix.
+        s.state = {
+            "frontmost_app": "Mail",
+            "ax_focus": {"role": "AXTextField", "title": ""},
+        }
+        adapter = _ScriptedRealtimeAdapter(
+            [
+                "type linqinghe@example.com\n",  # step 0 -> types recipient
+                "click 400 500\n",  # step 1 (cruise) -> pre_click_roi (click NOT executed!)
+                "type 新年快乐\n",  # step 2 (roi=1) -> MUST BE BLOCKED (pre_click_not_executed) even with blank title!
+                "click 500 500\n",  # step 3 (roi=1) -> clicks blank white body (0 pixel diff, AX focus -> AXWebArea!)
+                "type 新年快乐\n",  # step 4 -> types cleanly into AXWebArea body!
+                "done 已填好收件人与正文\n",
+            ]
+        )
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s.live = agent
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + static_cruise_jpeg)
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await agent._run_utterance(None, "收件人 linqinghe@example.com 正文新年快乐", text_input=True)
+        await agent.close()
+        return ws, adapter
+
+    ws, adapter = asyncio.run(run())
+    typed = [c for c in ws.dispatched if c.startswith("type ")]
+    # Step 3 premature `type 新年快乐` was blocked; only recipient + body (after focus moved to AXWebArea) dispatched!
+    assert len(typed) == 2, ws.dispatched
+    assert "linqinghe@example.com" in typed[0]
+    assert "新年快乐" in typed[1]
+    assert any("尚未真正点击" in t for t in adapter.texts)
+    # Step 4 click moved AX focus to AXWebArea despite 0 pixel diff -> must NOT emit "画面零变化" warning!
+    assert all("画面零变化" not in t for t in adapter.texts)

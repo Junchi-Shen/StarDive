@@ -4241,6 +4241,15 @@ class QwenDirectLiveAgent:
         focus = state.get("ax_focus")
         return focus if isinstance(focus, dict) else None
 
+    def _ax_focus_signature(self) -> tuple[str, str, str]:
+        focus = self._current_ax_focus()
+        if not focus:
+            return ("", "", "")
+        role = str(focus.get("role") or "").strip()
+        title = str(focus.get("title") or "").strip()
+        ctx = str(focus.get("context") or "").strip()
+        return (role, title, ctx)
+
     def _current_page_key(self) -> tuple[str, str]:
         state = getattr(self.s, "state", None)
         if not isinstance(state, dict):
@@ -6789,7 +6798,10 @@ class QwenDirectLiveAgent:
                                         "double_click->scheduled_inspect",
                                     )
                                 )
-                                and classify_ax_focus(self._current_ax_focus()).kind in ("non_text", "unknown")
+                                and (
+                                    classify_ax_focus(self._current_ax_focus()).kind in ("non_text", "unknown")
+                                    or self.stats["commands_dispatched"] > dispatched_at_turn_start
+                                )
                             ):
                                 pre_click_type_retries += 1
                                 if step_crop_active and (
@@ -7271,8 +7283,9 @@ class QwenDirectLiveAgent:
                                 )
                             elif rcpt == "open_not_found":
                                 input_hint = (
-                                    "在已安装应用目录中未找到该名称。访问网页请改用 open 浏览器，"
-                                    "或换用准确的已安装应用名称/直接点击画面图标。"
+                                    "在已安装应用目录中未找到该名称。请先换用系统标准中/英文应用名再试一次 open"
+                                    "（如「邮件/Mail」「日历/Calendar」「备忘录/Notes」「无边记/Freeform」「信息/Messages」），"
+                                    "访问网页改用 open 浏览器；若必须点击程序坞或桌面图标，须先放大核清图标文字，切勿误点相邻图标。"
                                 )
                             elif rcpt in ("dispatched_check_new_frame", "already_open_foreground"):
                                 input_hint = (
@@ -9589,6 +9602,7 @@ class QwenDirectLiveAgent:
             self._awaiting_action_effect = True
             pre_open_state_t = float(getattr(self.s, "state_t", 0.0) or 0.0)
             pre_open_state_seq = int(getattr(self.s, "state_seq", 0) or 0)
+            pre_focus_sig = self._ax_focus_signature()
             st_pre = getattr(self.s, "state", None)
             raw_pre_bundle = st_pre.get("frontmost_bundle") if isinstance(st_pre, dict) else None
             pre_open_bundle = raw_pre_bundle if isinstance(raw_pre_bundle, str) and raw_pre_bundle else None
@@ -10082,6 +10096,36 @@ class QwenDirectLiveAgent:
                     self._clicked_field = step.text_target
                     self._replay_lock.clear_unconfirmed()
                     record_barrier()
+                    # Clicking an all-white multiline editor/body or tabbing between empty fields often
+                    # changes only a 1-pixel caret (below the tile pixel-diff threshold). If client AX
+                    # focus provably moved to a different control, report the action as effective so the
+                    # model does not misread it as a failed click and keep clicking in place.
+                    if parsed.verb in ("click", "double", "press"):
+                        post_focus_sig = self._ax_focus_signature()
+                        if (
+                            post_focus_sig == pre_focus_sig
+                            and post_frame is not None
+                            and int(getattr(self.s, "state_seq", 0) or 0) == pre_open_state_seq
+                        ):
+                            focus_deadline = self.s.clock.now() + 0.08
+                            while self.s.clock.now() < focus_deadline:
+                                if int(getattr(self.s, "state_seq", 0) or 0) != pre_open_state_seq:
+                                    break
+                                await asyncio.sleep(0.02)
+                            post_focus_sig = self._ax_focus_signature()
+                        if post_focus_sig != pre_focus_sig and any(post_focus_sig):
+                            self._last_action_pixel_changed = False
+                            if post_frame is not None and self.flywheel is not None:
+                                self.flywheel.record_image(
+                                    "evidence", self.context.step_count, post_frame.seq, post_frame.jpeg
+                                )
+                            self._trace(
+                                "receipt",
+                                step=self.context.step_count,
+                                status="dispatched",
+                                **({"evidence_seq": post_frame.seq} if post_frame is not None else {}),
+                            )
+                            return "dispatched_check_new_frame", "observe"
                     if post_frame is None:
                         self._trace("receipt", step=self.context.step_count, status="dispatched")
                     else:
