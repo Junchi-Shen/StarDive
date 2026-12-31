@@ -20,3 +20,4 @@ c54e4b3ab579a677206ea67af67da3c50b796704:docs/design/client-contract.md:generic-
 c54e4b3ab579a677206ea67af67da3c50b796704:protocol/client-contract/error_codes.json:generic-api-key:566
 c54e4b3ab579a677206ea67af67da3c50b796704:protocol/client-contract/error_codes.json:generic-api-key:581
 684969804cea49efebc5c2db0b94523013260409:app/Tests/FreefallCoreTests/RaixisAuthTests.swift:generic-api-key:132
+041ca8fb06f275706e794e0ff113ff47d55ea15d:tests/test_seed_control.py:generic-api-key:1774
