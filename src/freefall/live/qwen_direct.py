@@ -122,6 +122,18 @@ from ..stardive.memory_policy import (
     resolve_managed_memory_policy,
     upgrade_context_to_managed_disk,
 )
+from freefall.stardive.focus_policy import (
+    classify_ax_focus,
+    describe_crop_region_zh,
+    format_ax_focus_note,
+    is_calculator_compute_goal,
+    is_schedule_or_time_picker_goal,
+    is_user_meta_complaint_to_ai,
+    looks_like_ai_meta_reply,
+    looks_like_calculator_word_function_type,
+    should_block_type_in_recipient_field,
+    should_block_type_in_subject_field,
+)
 from freefall.stardive.long_term_memory import (
     LONG_TERM_MEMORY_VFS_PATH,
     distill_memories_with_llm,
@@ -310,8 +322,10 @@ _ROI_LOCAL_NO_CHANGE_HINT = (
     "不在框内严禁猜测，用不带坐标的 inspect 返回上一层。]"
 )
 _ROI_PRE_CLICK_CONFIRM_HINT = (
-    "[局部高清聚焦视图：整屏点击尚未执行，仅放大画面。请按本图 0-1000 局部坐标点击目标（或 key enter 发送），"
-    "勿直接 done；看不清可 inspect X Y W H 或 inspect X Y；不在框内严禁猜测，用不带坐标的 inspect 返回上一层。]"
+    "[局部高清聚焦视图：上一步整屏点击尚未执行（未点击、未切换焦点），仅放大画面。"
+    "请先按本图 0-1000 局部坐标 click 目标控件/输入框（确认已聚焦时可用 key enter 发送），"
+    "严禁跳过 click 直接 type 或 done；看不清可 inspect X Y W H 或 inspect X Y；"
+    "不在框内严禁猜测，用不带坐标的 inspect 返回上一层。]"
 )
 _ROI_STAY_HINT = (
     "[局部高清聚焦视图（继续驻留）：按本图 0-1000 局部坐标继续操作或核对结果；"
@@ -322,15 +336,63 @@ _MAX_ROI_COORD_ECHO_RETRIES = 2
 _MAX_UI_ERROR_RETRIES = 2
 
 
+_PRE_DRAW_INSPECT_VERBS = frozenset({"draw_box", "draw_circle", "draw_arrow", "draw_line", "draw_label", "callout"})
+_ROI_ECHO_CHECK_VERBS = frozenset(
+    {"click", "double_click", "right_click", "draw_box", "draw_circle", "draw_label", "callout"}
+)
+
+
+def _pre_draw_inspect_plan(
+    cmd: ActionCommand,
+    *,
+    can_roi: bool,
+) -> tuple[_InspectROIRequest | None, tuple[int, int] | None]:
+    """Choose full-screen high-res vs padded ROI high-res before painting an overlay mark from cruise."""
+    v = cmd.verb
+    args = cmd.args
+    if v == "draw_box" and all(k in args for k in ("x", "y", "w", "h")):
+        x, y, w, h = int(args["x"]), int(args["y"]), int(args["w"]), int(args["h"])
+        if can_roi and w <= 350 and h <= 350:
+            rw = min(1000, max(420, w + 260))
+            rh = min(1000, max(340, h + 260))
+            rx = max(0, min(1000 - rw, round(x + w / 2.0 - rw / 2.0)))
+            ry = max(0, min(1000 - rh, round(y + h / 2.0 - rh / 2.0)))
+            return _InspectROIRequest(exact_region=(rx, ry, rw, rh), funnel_level=1), (x, y)
+        return None, None
+    if v == "draw_circle" and all(k in args for k in ("x", "y", "r")):
+        x, y, r = int(args["x"]), int(args["y"]), int(args["r"])
+        if can_roi and r <= 180:
+            return _InspectROIRequest(focus=(x, y), funnel_level=1), (x, y)
+        return None, None
+    if v in ("draw_label", "callout") and "x" in args and "y" in args:
+        x, y = int(args["x"]), int(args["y"])
+        if can_roi:
+            return _InspectROIRequest(focus=(x, y), funnel_level=1), (x, y)
+        return None, None
+    if v in ("draw_arrow", "draw_line") and all(k in args for k in ("x1", "y1", "x2", "y2")):
+        x1, y1, x2, y2 = int(args["x1"]), int(args["y1"]), int(args["x2"]), int(args["y2"])
+        x_min, x_max = min(x1, x2), max(x1, x2)
+        y_min, y_max = min(y1, y2), max(y1, y2)
+        span_w, span_h = x_max - x_min, y_max - y_min
+        if can_roi and span_w <= 350 and span_h <= 350:
+            rw = min(1000, max(420, span_w + 260))
+            rh = min(1000, max(340, span_h + 260))
+            rx = max(0, min(1000 - rw, round((x_min + x_max) / 2.0 - rw / 2.0)))
+            ry = max(0, min(1000 - rh, round((y_min + y_max) / 2.0 - rh / 2.0)))
+            return _InspectROIRequest(exact_region=(rx, ry, rw, rh), funnel_level=1), None
+        return None, None
+    return None, None
+
+
 def _is_roi_fullscreen_coord_echo(
     cmd: ActionCommand,
     origin_global: tuple[int, int] | None,
     crop_region: tuple[float, float, float, float] | None,
 ) -> bool:
-    """Detect when a model copies its preceding full-screen click coords verbatim into an offset ROI."""
+    """Detect when a model copies (or nearly echoes) its preceding full-screen click/draw coords into an offset ROI."""
     if origin_global is None or crop_region is None:
         return False
-    if cmd.verb not in ("click", "double_click", "right_click"):
+    if cmd.verb not in _ROI_ECHO_CHECK_VERBS:
         return False
     if "x" not in cmd.args or "y" not in cmd.args:
         return False
@@ -339,12 +401,18 @@ def _is_roi_fullscreen_coord_echo(
         return False
     rx, ry = int(cmd.args["x"]), int(cmd.args["y"])
     gx, gy = origin_global
-    if abs(rx - gx) > 2 or abs(ry - gy) > 2:
+    global_dist = math.hypot(rx - gx, ry - gy)
+    if global_dist > 12.0:
         return False
     # Project the global origin point into the ROI's local 0-1000 grid; ignore fixed points where both coincide.
     local_x = (gx - cx) / cw * 1000.0
     local_y = (gy - cy) / ch * 1000.0
-    return math.hypot(rx - local_x, ry - local_y) >= 60.0
+    local_dist = math.hypot(rx - local_x, ry - local_y)
+    # Exact echo (<=2 grid units) uses the original 60-unit separation floor; near-echo (<=12)
+    # requires a stronger >=80-unit separation from the projected local target to avoid false positives.
+    if abs(rx - gx) <= 2 and abs(ry - gy) <= 2:
+        return local_dist >= 60.0
+    return local_dist >= 80.0
 
 
 _MAX_STICKY_ROI_STEPS = 24
@@ -357,6 +425,13 @@ _MUTATING_HIRES_VERIFY_VERBS = frozenset({"click", "double_click", "right_click"
 _STICKY_ROI_HARD_EXIT_RCPTS = (
     "->stale_context",
     "->target_not_frontmost",
+    "->focus_in_recipient_field",
+    "->focus_in_subject_field",
+    "->no_change_done_retry",
+    "->own_floating_window",
+    "->overlay_draw_in_canvas_task",
+    "->ai_meta_text_in_type",
+    "->calc_word_func_in_type",
 )
 
 
@@ -394,6 +469,12 @@ def _no_visual_change_hint(cmd: ActionCommand) -> str:
             return (
                 f"上一步方向键 {combo} 已派发但界面未变化（该方向可能已顶边或无法合并）。"
                 "禁止重复同一方向键，请立即改用其他有效方向。"
+            )
+        if combo in ("tab", "shift+tab"):
+            return (
+                f"上一步切换键 {combo} 已派发但画面未见焦点变化（可能卡在地址栏、工具栏或不可见控件）。"
+                "禁止继续反复按 tab，请直接用鼠标点击目标输入框或下方正文空白区；"
+                "若目标区域不在当前局部视图内，请先输出不带坐标的 inspect 返回整屏再点击。"
             )
     if cmd.verb in ("click", "double_click", "right_click"):
         return (
@@ -441,6 +522,7 @@ class _InspectROIRequest:
     funnel_level: int = 1
     returning_to_parent: bool = False
     sticky: bool = False
+    window_snap: bool = False
 
 
 @dataclass(frozen=True)
@@ -556,6 +638,8 @@ def _failure_reply_message(rcpt: str, *, platform: str | None = None) -> str:
         return "后台模式不允许聚焦会抢占前台的元素，未执行操作。请改用前台模式重试。"
     if base == "user_modifier_held":
         return "检测到物理修饰键（如 Shift / Ctrl / Alt / Win / Cmd）处于按住状态，为防误触组合键未执行操作。请松开按键后重试。"
+    if base == "own_floating_window":
+        return "点击位置被 StarDive 自身悬浮窗遮挡，未执行操作。请拖动悬浮窗或移开目标窗口后重试。"
     if base in ("off_target_window", "off_target_app", "no_target_app"):
         return "目标窗口不在当前共享或前台范围内，未执行操作，已停止。"
     if base in ("focus_unverified", "type_target_mismatch"):
@@ -576,6 +660,10 @@ def _failure_reply_message(rcpt: str, *, platform: str | None = None) -> str:
         return "目标控件当前处于禁用状态，未执行操作。"
     if base == "copy_failed":
         return "区域截图写入剪贴板失败，请重试。"
+    if base == "ai_meta_text_in_type":
+        return "已拦截向外部应用误输入助手状态或说明文本，未发送。"
+    if base == "calc_word_func_in_type":
+        return "已拦截向计算器直接输入英文函数名（会误触单键快捷键），请改用计算器按键或原生快捷键重试。"
     return "无法核实上一步是否生效，为防重复执行已停止。"
 
 
@@ -1877,6 +1965,8 @@ class QwenDirectLiveAgent:
         # finished text into the active input box via standard gated `type` — NEVER auto-sending.
         state = getattr(self.s, "state", None)
         frontmost_app = str(state.get("frontmost_app") or "") if isinstance(state, dict) else ""
+        ax_focus = state.get("ax_focus") if isinstance(state, dict) else None
+        focus_info = classify_ax_focus(ax_focus)
         can_auto_insert = (
             not saw_input_takeover
             and not readonly
@@ -1889,8 +1979,15 @@ class QwenDirectLiveAgent:
                 query,
                 frontmost_app=frontmost_app,
                 dialogue_history=dialogue_history,
+                reply=reply,
             )
         )
+        if can_auto_insert and focus_info.blocks_long_body_auto_insert:
+            return (
+                f"已生成正文（当前焦点位于「{focus_info.display_label}」而非正文输入区，未自动填入；"
+                f"请先点击正文区后点右上角「复制」粘贴）：\n\n{reply}",
+                "done",
+            )
         if can_auto_insert:
             insert_text = format_text_for_input_insert(reply)
             if insert_text:
@@ -1956,8 +2053,19 @@ class QwenDirectLiveAgent:
         re.I,
     )
     _CANVAS_DRAW_HINT_RE = re.compile(
-        r"(?:画[一画个条幅张]|涂鸦|素描|白板|画布|曲线|自由图形|多选|框选|连选|扫选|卡牌|滑块|按住|"
-        r"\b(?:draw|sketch|paint|canvas|whiteboard|curve|freehand|multi[- ]?select|lasso|drag|slider)\b)",
+        r"(?:画(?!面|质|风|册|报|素|像|幅比例)|涂鸦|素描|简笔画|手绘|绘[制图画]|白板|画布|无边记|无边际|"
+        r"曲线|自由图形|多选|框选|连选|扫选|卡牌|滑块|按住|"
+        r"\b(?:draw|sketch|paint|doodle|freeform|canvas|whiteboard|curve|freehand|multi[- ]?select|lasso|drag|slider)\b)",
+        re.I,
+    )
+    _CANVAS_ART_INTENT_RE = re.compile(
+        r"(?:画(?!面|质|风|册|报|素|像|幅比例)|涂鸦|素描|简笔画|手绘|绘[制图画]|白板|画布|无边记|无边际|"
+        r"\b(?:draw|sketch|paint|doodle|freeform|canvas|whiteboard)\b)",
+        re.I,
+    )
+    _OVERLAY_ANNOTATE_INTENT_RE = re.compile(
+        r"(?:圈出|圈一下|标出|标一下|高亮|红框|箭头指|指给我看|在屏幕上标|标注出来|圈给我看|"
+        r"\b(?:highlight|annotate|point\s+out|circle\s+the\s+(?:button|icon|control|link))\b)",
         re.I,
     )
     _BROWSE_STRATEGY_HINT_RE = re.compile(
@@ -1996,6 +2104,13 @@ class QwenDirectLiveAgent:
     def _needs_canvas_draw_prompt(self, user_hint: str) -> bool:
         return bool(user_hint and self._CANVAS_DRAW_HINT_RE.search(user_hint))
 
+    def _is_canvas_drawing_goal(self, goal_text: str) -> bool:
+        if not goal_text:
+            return False
+        if self._OVERLAY_ANNOTATE_INTENT_RE.search(goal_text):
+            return False
+        return bool(self._CANVAS_ART_INTENT_RE.search(goal_text))
+
     def _needs_browse_strategy_prompt(self, user_hint: str) -> bool:
         return bool(user_hint and self._BROWSE_STRATEGY_HINT_RE.search(user_hint))
 
@@ -2026,18 +2141,20 @@ class QwenDirectLiveAgent:
         platform = resolve_platform(getattr(self.s, "platform", None))
         if platform == "macos":
             key_hint = (
-                "- key COMBO (当前系统为 macOS，快捷键用 cmd+c/cmd+v/cmd+a/cmd+f/cmd+l/cmd+down 等 cmd 组合，"
-                "勿误用 ctrl；支持 left、right、up、down、enter、escape、backspace、pagedown、pageup、home、end)"
+                "- key COMBO (当前系统为 macOS，快捷键用 cmd+n/cmd+c/cmd+v/cmd+a/cmd+f/cmd+l/cmd+down 等 cmd 组合，"
+                "勿误用 ctrl；支持 tab、shift+tab、left、right、up、down、enter、escape、backspace、pagedown、pageup、home、end)"
             )
             find_shortcut = "key cmd+f"
             bottom_shortcut = "key cmd+down / key end"
+            new_item_shortcut = "key cmd+n"
         else:
             key_hint = (
-                "- key COMBO (快捷键用 ctrl+c/ctrl+v/ctrl+a/ctrl+f/ctrl+l/ctrl+end 等 ctrl 组合；"
-                "支持 left、right、up、down、enter、escape、backspace、pagedown、pageup、home、end)"
+                "- key COMBO (快捷键用 ctrl+n/ctrl+c/ctrl+v/ctrl+a/ctrl+f/ctrl+l/ctrl+end 等 ctrl 组合；"
+                "支持 tab、shift+tab、left、right、up、down、enter、escape、backspace、pagedown、pageup、home、end)"
             )
             find_shortcut = "key ctrl+f"
             bottom_shortcut = "key ctrl+end / key end"
+            new_item_shortcut = "key ctrl+n"
         base_prompt = DEFAULT_SYSTEM_PROMPT
         # Standby already includes voice disambiguation. Removing that block on a late
         # transcript would clear an in-flight audio buffer and resend the same PCM.
@@ -2071,12 +2188,22 @@ class QwenDirectLiveAgent:
             "直接用 done 输出完整清晰的多行 Markdown（可用小标题、分点、代码块），严格满足用户要求的深度与字数，不要刻意压缩成一句话。\n"
             f"{next_rule + 2}. 发消息防误发与连续承接：若用户只说了“给某人发消息”但尚未说明具体内容，"
             "先打开对应聊天窗口并定位到该联系人，再用 done 告知已就绪并等待用户说出内容，严禁擅自编造或发送；"
+            "给指定联系人发带主题/字数要求的长消息时，须先打开应用并按拼音搜索核对聊天顶部确为该联系人（警惕同音异字，切勿发错人），"
+            "再把完整正文以单行 type 填入消息框并核对后发送；"
+            "严禁把助手自身的状态汇报、道歉、报错分析或用户对助手的吐槽/责备通过 type 输入到聊天框或编辑器（一律仅用 done 回复用户）；"
             "当用户随后说出内容或说“继续给他发……”时，直接承接当前聊天对象输入并发送新内容，切勿重复发送历史消息。\n"
+            f"{next_rule + 3}. 多字段表单/写信与新建快捷键：新建窗口、邮件或文档优先用快捷键（{new_item_shortcut}），避免误点邻近列表项；"
+            "在收件人/地址栏输入邮箱后按 key enter 确认联系人胶囊，确认后焦点通常仍停留在收件人栏内，严禁直接输入主题或正文；"
+            "请先点击主题栏或下方正文空白区（若按一次 key tab 未切换焦点切勿连续盲按，直接用鼠标点击目标区域），"
+            "若目标区不在当前局部裁剪框内立即输出不带坐标的 inspect 返回整屏；"
+            "输入主题或正文前核对目标栏当前已有文字，严禁在已有内容后重复 type 同一句导致文字叠加。\n"
         )
-        next_rule += 3
+        next_rule += 4
         if self._needs_canvas_draw_prompt(user_hint):
             prompt += (
-                f"{next_rule}. 画布/白板绘图用多点 drag X1 Y1 X2 Y2 X3 Y3 ...（6-24个轮廓点）一笔落画；"
+                f"{next_rule}. 画布/白板绘图（如无边记/画图/白板里画人物、动物、图形）："
+                "必须先选中应用工具栏的画笔/铅笔/马克笔工具，再用多点 drag X1 Y1 X2 Y2 X3 Y3 ...（6-24个轮廓点）分笔落画；"
+                "严禁用 draw_box/draw_circle/draw_arrow 透明屏幕标注冒充画布画画！"
                 "连续多选相邻条目用水平 drag 扫选；修饰键多选用 hold_key + 点击/拖拽 + release_key 并及时松开。\n"
             )
             next_rule += 1
@@ -4117,6 +4244,22 @@ class QwenDirectLiveAgent:
         self._queue.put_nowait(("text", (cleaned, cursor, authority)))
         return True
 
+    def _current_ax_focus(self) -> dict[str, Any] | None:
+        state = getattr(self.s, "state", None)
+        if not isinstance(state, dict):
+            return None
+        focus = state.get("ax_focus")
+        return focus if isinstance(focus, dict) else None
+
+    def _ax_focus_signature(self) -> tuple[str, str, str]:
+        focus = self._current_ax_focus()
+        if not focus:
+            return ("", "", "")
+        role = str(focus.get("role") or "").strip()
+        title = str(focus.get("title") or "").strip()
+        ctx = str(focus.get("context") or "").strip()
+        return (role, title, ctx)
+
     def _current_page_key(self) -> tuple[str, str]:
         state = getattr(self.s, "state", None)
         if not isinstance(state, dict):
@@ -4811,6 +4954,21 @@ class QwenDirectLiveAgent:
         roi_origin_global_point: tuple[int, int] | None = None
         roi_echo_retries = 0
         pre_click_done_retries = 0
+        pre_click_type_retries = 0
+        pre_draw_inspect_retries = 0
+        no_change_done_retries = 0
+        prev_step_was_roi_no_change_click = False
+        recipient_type_guard_retries = 0
+        subject_type_guard_retries = 0
+        ai_meta_type_guard_retries = 0
+        calc_func_type_guard_retries = 0
+        calc_guidance_injected = False
+        schedule_guidance_injected = False
+        overlay_draw_canvas_guard_retries = 0
+        own_floating_window_retries = 0
+        consecutive_stale_click_vetoes = 0
+        turn_recipient_typed = False
+        turn_recipient_selected = False
         ui_error_retries = 0
         sticky_roi_steps = 0
         sticky_roi_no_change_streak = 0
@@ -4825,15 +4983,26 @@ class QwenDirectLiveAgent:
         pending_pcm: bytes | None = audio_pcm
         pending_prestreamed = prestreamed_audio
         pending_text = user_note
-        prompt_hint = user_note or local_transcript or ""
+        prompt_hint = (
+            user_note
+            or local_transcript
+            or (
+                (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                if native_vad_turn is not None
+                else ""
+            )
+            or ""
+        )
         base_prompt = self._effective_base_prompt(
-            user_hint=prompt_hint, voice_turn=not text_input and bool(audio_pcm or native_vad_turn is not None)
+            user_hint=prompt_hint,
+            voice_turn=not text_input and bool(audio_pcm or native_vad_turn is not None),
         )
         if base_prompt != self.context.system_prompt:
             self.context.system_prompt = base_prompt
             update_prompt = getattr(self.adapter, "update_system_prompt", None)
             if callable(update_prompt):
                 await update_prompt(base_prompt)
+        voice_text = native_vad_turn.transcript if native_vad_turn is not None else local_transcript
         if text_input:
             if self.context.voice_floor is not None:
                 goal = self.context.primary_goal
@@ -4874,11 +5043,13 @@ class QwenDirectLiveAgent:
             else:
                 self.context.retire_previous_items = False
             self._voice_question = ""
-            readonly_intent = is_readonly_intent(user_note)
+            readonly_intent = is_readonly_intent(user_note) or is_user_meta_complaint_to_ai(user_note)
             sensitive_intent = is_sensitive_intent(user_note)
         else:
-            readonly_intent = is_readonly_intent(local_transcript) if local_transcript else False
-            sensitive_intent = is_sensitive_intent(local_transcript) if local_transcript else False
+            readonly_intent = (
+                is_readonly_intent(voice_text) or is_user_meta_complaint_to_ai(voice_text) if voice_text else False
+            )
+            sensitive_intent = is_sensitive_intent(voice_text) if voice_text else False
 
         if (
             audio_pcm
@@ -4898,7 +5069,6 @@ class QwenDirectLiveAgent:
         visible_notes = self.context._visible_live_notes()
         if not sensitive_intent and visible_notes:
             sensitive_intent = is_sensitive_intent(visible_notes)
-        voice_text = native_vad_turn.transcript if native_vad_turn is not None else local_transcript
         if native_vad_turn is not None:
             voiced_ms = native_vad_turn.voiced_ms
         # Low speech share is only a risk signal when no final transcript exists.
@@ -5569,6 +5739,7 @@ class QwenDirectLiveAgent:
                     step_crop_box = None
                     step_crop_region = None
                     step_crop_active = False
+                    step_l1_window_snapped = False
                     step_roi_request: _InspectROIRequest | None = None
                     step_requested_region: tuple[int, int, int, int] | None = None
                     native_roi_frame: Frame | None = None
@@ -5612,6 +5783,7 @@ class QwenDirectLiveAgent:
                             if next_inspect_src in (
                                 "model",
                                 "pre_click_roi",
+                                "pre_draw_inspect",
                                 "roi_coord_echo",
                                 "sticky_roi",
                                 "done_hires_verify",
@@ -5868,6 +6040,14 @@ class QwenDirectLiveAgent:
                     step_crop_box = scaled.crop_box
                     step_crop_region = scaled.crop_region
                     step_crop_active = step_crop_region is not None or step_crop_box is not None
+                    step_l1_window_snapped = bool(
+                        step_crop_active
+                        and step_roi_request is not None
+                        and step_roi_request.funnel_level == 1
+                        and step_roi_request.bbox is None
+                        and not step_roi_request.returning_to_parent
+                        and (step_roi_request.focus is not None or step_roi_request.window_snap)
+                    )
                     if step_crop_region is not None:
                         last_roi_region = _freeze_crop_region(step_crop_region)
                     if scaled.tier == "inspect" or step_crop_active:
@@ -5944,7 +6124,15 @@ class QwenDirectLiveAgent:
                         elif step_roi_request is not None and step_roi_request.returning_to_parent:
                             crop_hint = _ROI_RETURN_PARENT_HINT
                         elif step_roi_request is not None and step_roi_request.sticky:
-                            crop_hint = _ROI_STAY_HINT
+                            region_desc = describe_crop_region_zh(step_crop_region)
+                            if region_desc:
+                                crop_hint = _ROI_STAY_HINT.replace(
+                                    "局部高清聚焦视图（继续驻留）",
+                                    f"局部高清聚焦视图（继续驻留，{region_desc}）",
+                                    1,
+                                )
+                            else:
+                                crop_hint = _ROI_STAY_HINT
                         else:
                             crop_hint = _ROI_CROP_HINT
                     elif prev_step_crop_active:
@@ -5955,11 +6143,67 @@ class QwenDirectLiveAgent:
                 step_review = _strip_fullscreen_review_lines(review) if step_crop_active else review
                 observed_frame = native_roi_frame or raw_frame
                 stale_frame_note = "" if audio_only_confirm_step else barrier.stale_frame_warning(observed_frame)
+                focus_note = (
+                    ""
+                    if audio_only_confirm_step or self.s.mode not in ("drive", "background")
+                    else format_ax_focus_note(self._current_ax_focus())
+                )
+                step_goal_text = (
+                    voice_goal
+                    or user_note
+                    or local_transcript
+                    or (
+                        (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                        if native_vad_turn is not None
+                        else ""
+                    )
+                    or self.context.active_primary_goal_text
+                    or ""
+                )
+                calc_note = ""
+                if (
+                    not calc_guidance_injected
+                    and step_native_turn is None
+                    and not audio_only_confirm_step
+                    and self.s.mode in ("drive", "background")
+                    and not readonly_intent
+                    and is_calculator_compute_goal(step_goal_text)
+                ):
+                    calc_guidance_injected = True
+                    calc_note = (
+                        "[计算器操作要点：切科学模式优先用快捷键（macOS 用 key cmd+2，Windows 用 key alt+2）；"
+                        "数字与四则运算符优先直接用键盘输入（如 type 3、type *、key enter），少点密集小键盘按键；"
+                        "密集小按键（如 ²√x 与 ³√x/x²）看不清先用 inspect X Y W H 放大再点；"
+                        "严禁向计算器 type 英文函数名（如 sqrt/sin/cos，会误触单键快捷键打出乱码；macOS 平方根快捷键可用 key option+v）；"
+                        "复合算式拆成单步核验（例如算 3×√3 先单独算 √3 确认主显示区为 1.732...，再乘 3 按 = 确认 5.196...）；"
+                        "一旦显示区出现错式或乱码，立刻按 key escape 或点 AC/C 清空重算，严禁在错式上继续盲点；"
+                        "done 前核对主显示区数值与心算估算一致。]"
+                    )
+                schedule_note = ""
+                if (
+                    not schedule_guidance_injected
+                    and step_native_turn is None
+                    and not audio_only_confirm_step
+                    and self.s.mode in ("drive", "background")
+                    and not readonly_intent
+                    and is_schedule_or_time_picker_goal(step_goal_text)
+                ):
+                    schedule_guidance_injected = True
+                    schedule_note = (
+                        "[日程与日期/时间选择器要点：日常会议/复盘等口语「3点到4点」默认为下午 15:00-16:00（24小时制或明确选「下午」），切勿误选凌晨 03:00；"
+                        "若新建日程快捷输入框支持自然语言时间，可一次性输入完整日程（如「明天 15:00 到 16:00 产品复盘会」）回车后再核对详情；"
+                        "修改分段日期/时间控件（年/月/日/时/分独立分段）时，禁止直接盲输带冒号整串或反复乱点，须先点清并高亮「时」段输入两位小时（如 15），"
+                        "再按 key tab/key right 或点「分」段输入 00，或展开下拉列表点选精确时间；"
+                        "完成前务必逐项核对实际显示的日期、开始时间、结束时间与提醒（如提前 15 分钟），全部确认一致再保存并 done。]"
+                    )
+                step_start_page_key = self._current_page_key()
                 turn_rec = self.context.start_turn(
                     user_text=pending_text,
                     frame=scaled,
                     cursor_norm=cursor_norm,
-                    sei_note="\n".join(filter(None, (crop_hint, stale_frame_note, step_review))),
+                    sei_note="\n".join(
+                        filter(None, (crop_hint, focus_note, calc_note, schedule_note, stale_frame_note, step_review))
+                    ),
                     receipt=last_receipt,
                     recalled_frame=recalled_frame,
                     frame_tag="" if audio_only_confirm_step else barrier.step_tag(observed_frame),
@@ -5980,7 +6224,15 @@ class QwenDirectLiveAgent:
                 # The realtime audio path sends only explicit text on the first step.
                 step_text = (
                     turn_rec.user_text
-                    if (marker is not None or step_review or step_crop_active or bool(crop_hint))
+                    if (
+                        marker is not None
+                        or step_review
+                        or step_crop_active
+                        or bool(crop_hint)
+                        or (bool(focus_note) and pending_pcm is None)
+                        or bool(calc_note)
+                        or bool(schedule_note)
+                    )
                     else pending_text
                 )
                 speech_cursor = None
@@ -6183,6 +6435,7 @@ class QwenDirectLiveAgent:
                     step_native_turn=step_native_turn,
                     native_turn_no_frame=native_turn_no_frame,
                     step_has_verify_budget=step_has_verify_budget,
+                    step_prev_roi_no_change_click=prev_step_was_roi_no_change_click,
                     _is_realtime_ws=is_realtime_ws,
                 ):
                     nonlocal \
@@ -6205,6 +6458,12 @@ class QwenDirectLiveAgent:
                     nonlocal turn_model_inspect, readonly_intent
                     nonlocal sensitive_intent, pending_confirm_for_turn
                     nonlocal roi_origin_global_point, roi_echo_retries, pre_click_done_retries, ui_error_retries
+                    nonlocal pre_click_type_retries, pre_draw_inspect_retries, subject_type_guard_retries
+                    nonlocal no_change_done_retries, recipient_type_guard_retries, ai_meta_type_guard_retries
+                    nonlocal calc_func_type_guard_retries
+                    nonlocal overlay_draw_canvas_guard_retries, own_floating_window_retries
+                    nonlocal consecutive_stale_click_vetoes
+                    nonlocal turn_recipient_typed, turn_recipient_selected
                     nonlocal needs_hires_done_verify, done_hires_verify_used, last_mutating_point, last_roi_region
                     for ev in events:
                         if control != "continue" or self._cancel_event.is_set():
@@ -6326,6 +6585,10 @@ class QwenDirectLiveAgent:
                                 "move",
                                 "scroll",
                                 "inspect",
+                                "draw_box",
+                                "draw_circle",
+                                "draw_label",
+                                "callout",
                             ):
                                 roi_origin_global_point = None
                                 roi_echo_retries = 0
@@ -6339,6 +6602,10 @@ class QwenDirectLiveAgent:
                                 "move",
                                 "scroll",
                                 "inspect",
+                                "draw_box",
+                                "draw_circle",
+                                "draw_label",
+                                "callout",
                             ):
                                 roi_origin_global_point = None
                                 roi_echo_retries = 0
@@ -6402,7 +6669,9 @@ class QwenDirectLiveAgent:
                             else ""
                         )
                         if live_native_tx:
-                            if not readonly_intent and is_readonly_intent(live_native_tx):
+                            if not readonly_intent and (
+                                is_readonly_intent(live_native_tx) or is_user_meta_complaint_to_ai(live_native_tx)
+                            ):
                                 readonly_intent = True
                             if not sensitive_intent and is_sensitive_intent(live_native_tx):
                                 sensitive_intent = True
@@ -6534,6 +6803,309 @@ class QwenDirectLiveAgent:
                                 )
                                 rcpt, control = "pre_click_not_executed", "observe"
                             elif (
+                                cmd.verb == "type"
+                                and pre_click_type_retries < 2
+                                and not readonly_intent
+                                and not self.bypass_gate
+                                and step_has_verify_budget
+                                and self.s.mode in ("drive", "background")
+                                and prev_receipt.endswith(
+                                    (
+                                        "click->scheduled_inspect",
+                                        "double_click->scheduled_inspect",
+                                    )
+                                )
+                                and (
+                                    classify_ax_focus(self._current_ax_focus()).kind in ("non_text", "unknown")
+                                    or self.stats["commands_dispatched"] > dispatched_at_turn_start
+                                )
+                            ):
+                                pre_click_type_retries += 1
+                                if step_crop_active and (
+                                    step_requested_region is not None or step_crop_region is not None
+                                ):
+                                    next_tier = "inspect"
+                                    next_inspect_src = "sticky_roi"
+                                    next_inspect_roi = _InspectROIRequest(
+                                        exact_region=step_requested_region or _freeze_crop_region(step_crop_region),
+                                        sticky=True,
+                                        funnel_level=max(1, len(viewport_stack)),
+                                    )
+                                input_hint = (
+                                    "[提醒：上一步整屏点击仅触发了局部高清放大，尚未真正点击、也未切换键盘焦点，"
+                                    "已拦截本次 type 防止误输进旧字段！请先按本图 0-1000 局部坐标 click 目标输入框或时间分段确认聚焦，"
+                                    "再输入内容；若目标框不在本图内，输出不带坐标的 inspect 返回整屏。]"
+                                )
+                                rcpt, control = "pre_click_not_executed", "observe"
+                            elif (
+                                cmd.verb in ("draw_box", "draw_circle", "draw_arrow", "draw_line", "draw_ink")
+                                and overlay_draw_canvas_guard_retries < 1
+                                and not readonly_intent
+                                and self.s.mode == "drive"
+                                and not self.bypass_gate
+                                and step_has_verify_budget
+                                and self._is_canvas_drawing_goal(
+                                    voice_goal
+                                    or user_note
+                                    or local_transcript
+                                    or (
+                                        (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                                        if native_vad_turn is not None
+                                        else ""
+                                    )
+                                    or self.context.active_primary_goal_text
+                                    or ""
+                                )
+                            ):
+                                overlay_draw_canvas_guard_retries += 1
+                                roi_origin_global_point = None
+                                roi_echo_retries = 0
+                                viewport_stack.clear()
+                                input_hint = (
+                                    f"[防误用拦截：{cmd.verb} 只是透明屏幕指示浮层，不会在应用画布里留下任何笔迹！"
+                                    "请先确认应用画布已选中画笔/铅笔/马克笔工具，再使用多点 drag X1 Y1 X2 Y2 X3 Y3 ... "
+                                    "（6-24个轮廓点）分笔在画布空白区真正画出目标轮廓与细节。]"
+                                )
+                                rcpt, control = "overlay_draw_in_canvas_task", "observe"
+                            elif (
+                                cmd.verb in _PRE_DRAW_INSPECT_VERBS
+                                and pre_draw_inspect_retries < 1
+                                and not self.bypass_gate
+                                and step_has_verify_budget
+                                and not (self._opened and not self._target_valid())
+                                and step_tier == "cruise"
+                                and not step_crop_active
+                                and "frame.inspect" in self.s.capabilities
+                                and isinstance(self.adapter, QwenRealtimeAdapter)
+                                and self.adapter._ws is not None
+                                and any(
+                                    phys > dim * 1.15
+                                    for phys, dim in zip(
+                                        self._physical_surface_size(raw_frame),
+                                        (raw_frame.width, raw_frame.height),
+                                    )
+                                )
+                            ):
+                                if self._streaming_ink_active:
+                                    self._streaming_ink_active = False
+                                    await self.s.emit("ink.draw", shape="clear", params={})
+                                self._ink_payload = ""
+                                self._ink_preview = None
+                                pre_draw_inspect_retries += 1
+                                draw_roi_req, draw_origin = _pre_draw_inspect_plan(cmd, can_roi=self._can_native_roi())
+                                next_tier = "inspect"
+                                next_inspect_src = "pre_draw_inspect"
+                                viewport_stack.clear()
+                                if draw_roi_req is not None:
+                                    viewport_stack.append(None)
+                                    roi_origin_global_point = draw_origin
+                                    roi_echo_retries = 0
+                                    next_inspect_roi = draw_roi_req
+                                    input_hint = (
+                                        "[局部高清聚焦视图：上一步屏幕标注尚未绘制，仅放大目标区域以便精准对齐。"
+                                        "请按本图 0-1000 局部坐标重新输出精确贴合目标边缘的 draw_box X Y W H"
+                                        "（X Y 为左上角、W H 为宽高，切勿填右下角 X2 Y2）或 draw_circle X Y R，再用 done 回复；"
+                                        "若目标跨越框外请输出不带坐标的 inspect 返回全屏高清图。]"
+                                    )
+                                else:
+                                    roi_origin_global_point = None
+                                    roi_echo_retries = 0
+                                    next_inspect_roi = None
+                                    input_hint = (
+                                        "[全屏高清视图：上一步屏幕标注尚未绘制，已切换为全屏高清大图以便精准对齐整行或大范围目标。"
+                                        "请对照高清画面重新输出精确贴合目标外缘的 draw_box X Y W H"
+                                        "（X Y 为左上角、W H 为宽高，切勿填右下角 X2 Y2）或 draw_circle X Y R，再用 done 回复。]"
+                                    )
+                                rcpt, control = "scheduled_inspect", "inspect"
+                            elif (
+                                cmd.verb == "type"
+                                and not readonly_intent
+                                and not self.bypass_gate
+                                and self.s.mode in ("drive", "background")
+                                and looks_like_ai_meta_reply(str(cmd.args.get("text", "")))
+                                and not (
+                                    (
+                                        goal_norm := re.sub(
+                                            r"\s+",
+                                            "",
+                                            voice_goal
+                                            or user_note
+                                            or local_transcript
+                                            or (
+                                                (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                                                if native_vad_turn is not None
+                                                else ""
+                                            )
+                                            or self.context.active_primary_goal_text
+                                            or "",
+                                        )
+                                    )
+                                    and (typed_prefix := re.sub(r"\s+", "", str(cmd.args.get("text", "")))[:12])
+                                    and len(typed_prefix) >= 6
+                                    and typed_prefix in goal_norm
+                                )
+                            ):
+                                roi_origin_global_point = None
+                                roi_echo_retries = 0
+                                viewport_stack.clear()
+                                if ai_meta_type_guard_retries < 1 and step_has_verify_budget:
+                                    ai_meta_type_guard_retries += 1
+                                    if "frame.inspect" in self.s.capabilities:
+                                        next_tier = "inspect"
+                                        next_inspect_src = "other"
+                                        next_inspect_roi = None
+                                    input_hint = (
+                                        "[防误输拦截：刚才试图用 type 向外部应用输入助手自身的状态汇报、道歉或报错说明，已拦截未输入！"
+                                        "切勿把助手回复或吐槽分析打进聊天框或编辑器；向用户汇报请用 done TEXT，"
+                                        "若确需向当前聊天对象发正文请只输入发给对方的正文内容。]"
+                                    )
+                                    rcpt, control = "ai_meta_text_in_type", "observe"
+                                else:
+                                    rcpt, control = "ai_meta_text_in_type", "failed"
+                            elif (
+                                cmd.verb == "type"
+                                and not readonly_intent
+                                and not self.bypass_gate
+                                and self.s.mode in ("drive", "background")
+                                and looks_like_calculator_word_function_type(str(cmd.args.get("text", "")))
+                                and is_calculator_compute_goal(
+                                    voice_goal
+                                    or user_note
+                                    or local_transcript
+                                    or (
+                                        (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                                        if native_vad_turn is not None
+                                        else ""
+                                    )
+                                    or self.context.active_primary_goal_text
+                                    or ""
+                                )
+                            ):
+                                roi_origin_global_point = None
+                                roi_echo_retries = 0
+                                viewport_stack.clear()
+                                if calc_func_type_guard_retries < 2 and step_has_verify_budget:
+                                    calc_func_type_guard_retries += 1
+                                    input_hint = (
+                                        "[防误输拦截：桌面计算器不支持直接键入英文函数名（如 sqrt/sin/cos），"
+                                        "字母会误触计算器单键快捷键导致错式，已拦截未输入！"
+                                        "请先按 key escape 或点 AC/C 确保显示区干净，再分步点击计算器功能键"
+                                        "（如先输入数字 2 再点 ²√x 确认 1.4142...，macOS 也可按 key option+v；确认无误后再乘 2 按 =）。]"
+                                    )
+                                    rcpt, control = "calc_word_func_in_type", "observe"
+                                else:
+                                    rcpt, control = "calc_word_func_in_type", "failed"
+                            elif (
+                                cmd.verb == "type"
+                                and recipient_type_guard_retries < 1
+                                and not readonly_intent
+                                and not self.bypass_gate
+                                and step_has_verify_budget
+                                and self.s.mode in ("drive", "background")
+                                and (cur_focus := classify_ax_focus(self._current_ax_focus())).is_recipient
+                                and should_block_type_in_recipient_field(
+                                    str(cmd.args.get("text", "")),
+                                    prior_recipient_selected=turn_recipient_selected,
+                                    goal_text=(voice_goal or user_note or ""),
+                                )
+                            ):
+                                recipient_type_guard_retries += 1
+                                roi_origin_global_point = None
+                                roi_echo_retries = 0
+                                viewport_stack.clear()
+                                if "frame.inspect" in self.s.capabilities:
+                                    next_tier = "inspect"
+                                    next_inspect_src = "other"
+                                    next_inspect_roi = None
+                                input_hint = (
+                                    f"[防误填拦截：当前键盘焦点仍在「{cur_focus.display_label}」收件人/地址栏内，未向该框输入这段内容！"
+                                    "请先点击主题栏或下方正文空白区确认焦点已离开地址栏，再输入内容；"
+                                    "已切回整屏视图便于定位目标输入区。]"
+                                )
+                                rcpt, control = "focus_in_recipient_field", "observe"
+                            elif (
+                                cmd.verb == "type"
+                                and subject_type_guard_retries < 1
+                                and not readonly_intent
+                                and not self.bypass_gate
+                                and step_has_verify_budget
+                                and self.s.mode in ("drive", "background")
+                                and (cur_focus := classify_ax_focus(self._current_ax_focus())).kind == "subject"
+                                and should_block_type_in_subject_field(
+                                    str(cmd.args.get("text", "")),
+                                    goal_text=(
+                                        voice_goal
+                                        or user_note
+                                        or local_transcript
+                                        or (
+                                            (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                                            if native_vad_turn is not None
+                                            else ""
+                                        )
+                                        or self.context.active_primary_goal_text
+                                        or ""
+                                    ),
+                                )
+                            ):
+                                subject_type_guard_retries += 1
+                                roi_origin_global_point = None
+                                roi_echo_retries = 0
+                                viewport_stack.clear()
+                                if "frame.inspect" in self.s.capabilities:
+                                    next_tier = "inspect"
+                                    next_inspect_src = "other"
+                                    next_inspect_roi = None
+                                input_hint = (
+                                    f"[防误填拦截：当前键盘焦点仍在单行主题栏「{cur_focus.display_label}」内，未把正文长内容填入主题栏！"
+                                    "请直接点击下方正文空白区确认焦点进入正文后，再用单行 type 输入完整正文；"
+                                    "已切回整屏视图便于定位正文区域。]"
+                                )
+                                rcpt, control = "focus_in_subject_field", "observe"
+                            elif (
+                                cmd.verb in ("done", "answer")
+                                and no_change_done_retries < 1
+                                and not readonly_intent
+                                and self.s.mode == "drive"
+                                and not self.bypass_gate
+                                and step_has_verify_budget
+                                and step_crop_active
+                                and step_prev_roi_no_change_click
+                                and not any(
+                                    k in str(cmd.args.get("text", ""))
+                                    for k in (
+                                        "不存在",
+                                        "找不到",
+                                        "未找到",
+                                        "没有",
+                                        "取消",
+                                        "无法",
+                                        "不能",
+                                        "失败",
+                                        "未生效",
+                                        "没变化",
+                                        "已在",
+                                        "已经",
+                                        "已核对",
+                                        "已确认",
+                                    )
+                                )
+                            ):
+                                no_change_done_retries += 1
+                                roi_origin_global_point = None
+                                roi_echo_retries = 0
+                                viewport_stack.clear()
+                                if "frame.inspect" in self.s.capabilities:
+                                    next_tier = "inspect"
+                                    next_inspect_src = "other"
+                                    next_inspect_roi = None
+                                input_hint = (
+                                    "[提醒：上一步操作返回 dispatched_no_visual_change（画面未发生可见变化），目标可能未命中或未生效！"
+                                    "已恢复整屏视图，请核对最新画面：若目标尚未生效，请重新精准定位或改用快捷键"
+                                    "（新建可用 key cmd+n / ctrl+n，搜索可用 key cmd+k / ctrl+k），勿直接 done；"
+                                    "若确实已完成或无法继续，请如实说明实际状态。]"
+                                )
+                                rcpt, control = "no_change_done_retry", "observe"
+                            elif (
                                 cmd.verb in ("done", "answer")
                                 and needs_hires_done_verify
                                 and not done_hires_verify_used
@@ -6605,6 +7177,20 @@ class QwenDirectLiveAgent:
                                     barrier=barrier,
                                     dispatch_clock=step_dispatch_clock,
                                 )
+                        if rcpt == "own_floating_window" and control == "failed" and own_floating_window_retries < 2:
+                            own_floating_window_retries += 1
+                            roi_origin_global_point = None
+                            roi_echo_retries = 0
+                            viewport_stack.clear()
+                            if "frame.inspect" in self.s.capabilities:
+                                next_tier = "inspect"
+                                next_inspect_src = "other"
+                                next_inspect_roi = None
+                            input_hint = (
+                                "[提醒：刚才点击位置被 StarDive 自身悬浮窗/状态条遮挡，为防误触已拦截未点击！"
+                                "切勿再点同一被遮挡坐标：请改用快捷键、通过顶部菜单栏操作，或先将目标窗口移离悬浮区后再点击。]"
+                            )
+                            control = "observe"
                         if (
                             cmd.verb == "ui"
                             and control == "failed"
@@ -6684,12 +7270,28 @@ class QwenDirectLiveAgent:
                                 "先前打开的目标应用当前已不在前台，未发送操作。"
                                 "如需继续操作该应用请先输出 open 重新切回前台，或核对当前前台窗口。"
                             )
-                        elif control == "observe" and cmd.verb == "click":
+                        elif control == "observe" and cmd.verb in ("click", "double_click", "right_click"):
                             if rcpt in ("stale_target", "stale_context") or rcpt.startswith("skipped_roi_mutated"):
-                                input_hint = (
-                                    "目标区域在页面加载或渲染期间发生变化，未发送点击；"
-                                    "请根据最新画面重新确认目标坐标后再操作。"
-                                )
+                                consecutive_stale_click_vetoes += 1
+                                if consecutive_stale_click_vetoes >= 2:
+                                    roi_origin_global_point = None
+                                    roi_echo_retries = 0
+                                    viewport_stack.clear()
+                                    if "frame.inspect" in self.s.capabilities:
+                                        next_tier = "inspect"
+                                        next_inspect_src = "other"
+                                        next_inspect_roi = None
+                                    input_hint = (
+                                        "[提醒：该目标区域连续多次在点击前发生画面变动（可能处于动画/视频播放/加载中或缺少可识别控件），"
+                                        "已被安全闸连续拦截！切勿继续盲目重复点击同一位置：若页面仍在加载请先 wait 1500 等待稳定；"
+                                        "优先改用键盘/快捷键操作（如 key tab / key enter / key space / 快捷键），或点击旁边静止控件；"
+                                        "若无法绕开请用 ask/done 如实说明卡点。]"
+                                    )
+                                else:
+                                    input_hint = (
+                                        "目标区域在页面加载或渲染期间发生变化，未发送点击；"
+                                        "请根据最新画面重新确认目标坐标后再操作。"
+                                    )
                         elif control == "observe" and cmd.verb == "open":
                             if rcpt == "open_needs_location":
                                 input_hint = (
@@ -6698,8 +7300,9 @@ class QwenDirectLiveAgent:
                                 )
                             elif rcpt == "open_not_found":
                                 input_hint = (
-                                    "在已安装应用目录中未找到该名称。访问网页请改用 open 浏览器，"
-                                    "或换用准确的已安装应用名称/直接点击画面图标。"
+                                    "在已安装应用目录中未找到该名称。请先换用系统标准中/英文应用名再试一次 open"
+                                    "（如「邮件/Mail」「日历/Calendar」「备忘录/Notes」「无边记/Freeform」「信息/Messages」），"
+                                    "访问网页改用 open 浏览器；若必须点击程序坞或桌面图标，须先放大核清图标文字，切勿误点相邻图标。"
                                 )
                             elif rcpt in ("dispatched_check_new_frame", "already_open_foreground"):
                                 input_hint = (
@@ -6725,6 +7328,15 @@ class QwenDirectLiveAgent:
                             "dispatched_no_visual_change",
                             "field_value_verified",
                             "clipboard_copied",
+                            "waited",
+                        ):
+                            consecutive_stale_click_vetoes = 0
+                        if rcpt in (
+                            "ok",
+                            "dispatched_check_new_frame",
+                            "dispatched_no_visual_change",
+                            "field_value_verified",
+                            "clipboard_copied",
                         ):
                             action_pixel_changed = bool(
                                 self._last_action_pixel_changed
@@ -6740,6 +7352,28 @@ class QwenDirectLiveAgent:
                             if cmd.verb in _MUTATING_HIRES_VERIFY_VERBS:
                                 needs_hires_done_verify = True
                                 done_hires_verify_used = False
+                                if action_pixel_changed or rcpt == "field_value_verified":
+                                    no_change_done_retries = 0
+                                post_focus = classify_ax_focus(self._current_ax_focus())
+                                if post_focus.is_recipient:
+                                    if cmd.verb == "type":
+                                        turn_recipient_typed = True
+                                    elif (
+                                        cmd.verb == "key"
+                                        and str(cmd.args.get("combo", "")).strip().lower() in ("enter", "return")
+                                    ) or (turn_recipient_typed and cmd.verb in ("click", "double_click")):
+                                        turn_recipient_selected = True
+                                elif cmd.verb == "key" and "tab" in str(cmd.args.get("combo", "")).strip().lower():
+                                    turn_recipient_typed = False
+                                    turn_recipient_selected = False
+                                    recipient_type_guard_retries = 0
+                                    subject_type_guard_retries = 0
+                                elif post_focus.role or post_focus.title:
+                                    turn_recipient_typed = False
+                                    turn_recipient_selected = False
+                                    recipient_type_guard_retries = 0
+                                    if post_focus.kind != "subject":
+                                        subject_type_guard_retries = 0
                                 if "x" in cmd.args and "y" in cmd.args:
                                     mx, my = int(cmd.args["x"]), int(cmd.args["y"])
                                     last_mutating_point = (mx, my)
@@ -7105,11 +7739,17 @@ class QwenDirectLiveAgent:
                             and not interrupted
                             and step_native_turn.transcript
                         ):
+                            native_tx = step_native_turn.transcript.strip()
+                            native_slow_readonly = bool(
+                                readonly_intent
+                                or is_readonly_intent(native_tx)
+                                or is_user_meta_complaint_to_ai(native_tx)
+                            )
                             native_slow_reply, native_slow_status = await self._try_slow_brain_qa(
-                                step_native_turn.transcript.strip(),
+                                native_tx,
                                 authority=turn_authority,
                                 text_input=False,
-                                readonly=readonly_intent,
+                                readonly=native_slow_readonly,
                                 native_vad_turn=None,
                                 prestreamed_audio=False,
                                 generation=_turn_write_gen(),
@@ -7720,6 +8360,25 @@ class QwenDirectLiveAgent:
                 step_no_visual_change = bool(executed) and (
                     any("->dispatched_no_visual_change" in entry for entry in executed) and not step_pixel_changed
                 )
+                prev_step_was_roi_no_change_click = bool(
+                    step_crop_active
+                    and step_no_visual_change
+                    and any(
+                        entry.endswith(
+                            (
+                                "click->dispatched_no_visual_change",
+                                "double_click->dispatched_no_visual_change",
+                                "right_click->dispatched_no_visual_change",
+                            )
+                        )
+                        for entry in executed
+                    )
+                )
+                after_page_key = self._current_page_key()
+                step_page_changed = bool(
+                    after_page_key != step_start_page_key
+                    and (after_page_key[0] != step_start_page_key[0] or bool(after_page_key[1]))
+                )
                 need_hard_reset_check = (
                     step_crop_active or last_roi_region is not None or last_mutating_point is not None
                 )
@@ -7727,6 +8386,7 @@ class QwenDirectLiveAgent:
                     verdict.is_cycle
                     or bool(verdict.watchdog_hint)
                     or progress._pending_inspect is not None
+                    or step_page_changed
                     or (last_action is not None and last_action.verb == "open")
                     or any(
                         any(marker_rcpt in entry for marker_rcpt in _STICKY_ROI_HARD_EXIT_RCPTS) for entry in executed
@@ -7801,11 +8461,27 @@ class QwenDirectLiveAgent:
                     ):
                         next_tier = "inspect"
                         next_inspect_src = "sticky_roi"
-                        next_inspect_roi = _InspectROIRequest(
-                            exact_region=_freeze_crop_region(step_crop_region),
-                            sticky=True,
-                            funnel_level=1,
-                        )
+                        cx, cy, cw, ch = step_crop_region
+                        if step_l1_window_snapped and (cw < 450.0 or ch < 450.0):
+                            # Re-issue an L1 window-snap centered on the compact window so resizing
+                            # (e.g., Basic -> Scientific Calculator or opening a side drawer)
+                            # immediately re-encloses 100% of the expanded window instead of clipping it.
+                            next_inspect_roi = _InspectROIRequest(
+                                focus=(
+                                    max(0, min(999, round(cx + cw / 2.0))),
+                                    max(0, min(999, round(cy + ch / 2.0))),
+                                ),
+                                sticky=True,
+                                funnel_level=1,
+                                window_snap=True,
+                            )
+                        else:
+                            next_inspect_roi = _InspectROIRequest(
+                                exact_region=_freeze_crop_region(step_crop_region),
+                                sticky=True,
+                                funnel_level=1,
+                                window_snap=step_l1_window_snapped,
+                            )
                         sticky_roi_steps += 1
                         sticky_roi_no_change_streak = sticky_roi_no_change_streak + 1 if step_no_visual_change else 0
                         if not viewport_stack:
@@ -8866,12 +9542,21 @@ class QwenDirectLiveAgent:
                     mean_diff_threshold=self.roi_threshold,
                 )
                 target = self._roi_reobserved_target
+                reobserve_tol_px = 32.0
+                disp_info = (getattr(self.s, "displays", None) or {}).get(raw_frame.display)
+                if isinstance(disp_info, dict) and disp_info.get("width_pt"):
+                    try:
+                        eff_scale = raw_frame.width / max(1.0, float(disp_info["width_pt"]))
+                        if eff_scale > 1.25:
+                            reobserve_tol_px = min(64.0, 32.0 * eff_scale)
+                    except (TypeError, ValueError):
+                        pass
                 if not roi.mutated:
                     self._roi_reobserved_target = None
                 elif (
                     target is None
-                    or abs(x - target[0]) * raw_frame.width / 1000 > 32
-                    or abs(y - target[1]) * raw_frame.height / 1000 > 32
+                    or abs(x - target[0]) * raw_frame.width / 1000 > reobserve_tol_px
+                    or abs(y - target[1]) * raw_frame.height / 1000 > reobserve_tol_px
                 ):
                     self._roi_reobserved_target = (x, y)
                     self.stats["roi_blocks"] += 1
@@ -8934,6 +9619,7 @@ class QwenDirectLiveAgent:
             self._awaiting_action_effect = True
             pre_open_state_t = float(getattr(self.s, "state_t", 0.0) or 0.0)
             pre_open_state_seq = int(getattr(self.s, "state_seq", 0) or 0)
+            pre_focus_sig = self._ax_focus_signature()
             st_pre = getattr(self.s, "state", None)
             raw_pre_bundle = st_pre.get("frontmost_bundle") if isinstance(st_pre, dict) else None
             pre_open_bundle = raw_pre_bundle if isinstance(raw_pre_bundle, str) and raw_pre_bundle else None
@@ -9003,6 +9689,13 @@ class QwenDirectLiveAgent:
                     if not step.sent and parsed.verb != "open" and self._opened and not self._target_valid():
                         self._replay_lock.clear_unconfirmed()
                         return "target_not_frontmost", "observe"
+                    if (
+                        (not step.sent or step.not_executed)
+                        and step.error == "off_target_window"
+                        and step.refusal_reason == "own_floating_window"
+                    ):
+                        self._replay_lock.clear_unconfirmed()
+                        return "own_floating_window", "failed"
                     if (not step.sent or step.not_executed) and step.error in ("stale_target", "stale_context"):
                         if raw_frame.meta.get("discarded"):
                             return "frame_held", "cancelled"
@@ -9420,6 +10113,36 @@ class QwenDirectLiveAgent:
                     self._clicked_field = step.text_target
                     self._replay_lock.clear_unconfirmed()
                     record_barrier()
+                    # Clicking an all-white multiline editor/body or tabbing between empty fields often
+                    # changes only a 1-pixel caret (below the tile pixel-diff threshold). If client AX
+                    # focus provably moved to a different control, report the action as effective so the
+                    # model does not misread it as a failed click and keep clicking in place.
+                    if parsed.verb in ("click", "double", "press"):
+                        post_focus_sig = self._ax_focus_signature()
+                        if (
+                            post_focus_sig == pre_focus_sig
+                            and post_frame is not None
+                            and int(getattr(self.s, "state_seq", 0) or 0) == pre_open_state_seq
+                        ):
+                            focus_deadline = self.s.clock.now() + 0.08
+                            while self.s.clock.now() < focus_deadline:
+                                if int(getattr(self.s, "state_seq", 0) or 0) != pre_open_state_seq:
+                                    break
+                                await asyncio.sleep(0.02)
+                            post_focus_sig = self._ax_focus_signature()
+                        if post_focus_sig != pre_focus_sig and any(post_focus_sig):
+                            self._last_action_pixel_changed = False
+                            if post_frame is not None and self.flywheel is not None:
+                                self.flywheel.record_image(
+                                    "evidence", self.context.step_count, post_frame.seq, post_frame.jpeg
+                                )
+                            self._trace(
+                                "receipt",
+                                step=self.context.step_count,
+                                status="dispatched",
+                                **({"evidence_seq": post_frame.seq} if post_frame is not None else {}),
+                            )
+                            return "dispatched_check_new_frame", "observe"
                     if post_frame is None:
                         self._trace("receipt", step=self.context.step_count, status="dispatched")
                     else:

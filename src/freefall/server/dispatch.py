@@ -983,11 +983,16 @@ class LiveStep:
     target_valid: Callable[[], bool] | None = None
     opened: tuple[str | None, str | None] | None = None
     open_cmd_id: str | None = None
+    refusal_reason: str | None = None
 
     def record_command(self, item, reply):
         if self.command_observer:
             self.command_observer(item, reply)
         observed = (reply or {}).get("observed")
+        if isinstance(observed, dict):
+            reason = observed.get("reason")
+            if isinstance(reason, str) and reason:
+                self.refusal_reason = reason
         if isinstance(observed, dict) and observed.get("open") == "app":
             name, bundle = observed.get("opened_app"), observed.get("opened_bundle")
             self.opened = (
