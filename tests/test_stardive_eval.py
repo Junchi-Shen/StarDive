@@ -84,7 +84,7 @@ def test_wav_dir_delivers_full_selected_pcm_to_model(tmp_path, probe):
         clips.append(pcm)
         (tmp_path / f"{case.case_id}.wav").write_bytes(pcm16_to_wav(pcm))
     out = tmp_path / "result.json"
-    assert cli.main(["eval", "--allow-paid", "--suite", "betatest", "--wav-dir", str(tmp_path), "--out", str(out)]) == 0
+    assert cli.main(["eval", "--allow-paid", "--suite", "betatest", "--wav-dir", str(tmp_path), "--out", str(out)]) == 1
     assert [(text, pcm, wav) for text, pcm, wav, _ in probe.inputs] == [
         ("", clip, pcm16_to_wav(clip)) for clip in clips
     ]
@@ -153,7 +153,7 @@ def test_navigation_requires_explicit_wavs_and_keeps_default_suite_unchanged(tmp
     for case, clip in zip(cases, clips, strict=True):
         (tmp_path / f"{case.case_id}.wav").write_bytes(pcm16_to_wav(clip))
     out = tmp_path / "result.json"
-    assert cli.main([*args, "--wav-dir", str(tmp_path), "--out", str(out)]) == 0
+    assert cli.main([*args, "--wav-dir", str(tmp_path), "--out", str(out)]) == 1
     assert [pcm for _, pcm, _, _ in probe.inputs] == clips
     for case, (text, _, _, snapshot) in zip(cases, probe.inputs, strict=True):
         assert text == "" and all(value not in snapshot for value in (case.case_id, case.utterance, case.title))
@@ -178,7 +178,7 @@ def test_navigation_can_use_more_than_six_steps_without_claiming_progress(probe,
 def test_synthetic_default_is_labelled(tmp_path, probe, monkeypatch):
     monkeypatch.setattr(runner, "synthesize_mandarin_pcm", lambda _: bytes(640))
     out = tmp_path / "synthetic.json"
-    assert cli.main(["eval", "--allow-paid", "--suite", "betatest", "--out", str(out)]) == 0
+    assert cli.main(["eval", "--allow-paid", "--suite", "betatest", "--out", str(out)]) == 1
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["audio_source"] == "synthetic"
     assert data["environment"] == "mock_desktop"
@@ -294,12 +294,13 @@ def test_winlab_remote_eval_source(winlab, tmp_path, monkeypatch, probe, flag, s
         return subprocess.CompletedProcess(cmd, 0, "test", "")
 
     monkeypatch.setattr(subprocess, "run", run)
-    assert invoke(*flags, flag, str(tmp_path)) == 0
+    # The mock adapter answers every task by asking. Download the report but reject the score.
+    assert invoke(*flags, flag, str(tmp_path)) == 1
     assert [len(row[1]) for row in probe.inputs] == [64 if flag == "--audio-cache" else 128] * len(build_eval_cases())
 
 
 @pytest.mark.parametrize(
-    "failure", ["env", "audio", "scenario", "download", "invalid_report", "wrong_source", "cleanup", None]
+    "failure", ["env", "audio", "scenario", "download", "invalid_report", "wrong_source", "low_score", "cleanup", None]
 )
 def test_winlab_checks_each_stage_and_cleans_remote_inputs(winlab, monkeypatch, tmp_path, failure):
     invoke, calls, flags = winlab
@@ -324,8 +325,10 @@ def test_winlab_checks_each_stage_and_cleans_remote_inputs(winlab, monkeypatch, 
                 report = {
                     "environment": "mock_desktop",
                     "audio_source": "cached_synthetic" if failure == "wrong_source" else "wav",
-                    "summaries": [{"adapter": "test", "total": len(ids), "passed": 0}],
-                    "cases": [{"case_id": i, "adapter": "test", "passed": False} for i in ids],
+                    "summaries": [
+                        {"adapter": "test", "total": len(ids), "passed": 0 if failure == "low_score" else len(ids)}
+                    ],
+                    "cases": [{"case_id": i, "adapter": "test", "passed": failure != "low_score"} for i in ids],
                 }
                 Path(cmd[-1]).write_text("{}" if failure == "invalid_report" else json.dumps(report))
             else:
@@ -468,7 +471,7 @@ def test_late_voice_followup_cannot_pass_as_interruption(tmp_path, probe, monkey
     monkeypatch.setattr(advanced_e2e, "build_orthogonal_adapters", lambda _: [("probe", probe)])
     monkeypatch.setattr(advanced_e2e, "synthesize_mandarin_pcm", lambda _: bytes(640))
     out = tmp_path / "advanced.json"
-    assert cli.main(["advanced-eval", "--allow-paid", "--out", str(out)]) == 0
+    assert cli.main(["advanced-eval", "--allow-paid", "--out", str(out)]) == 1
     long, halt, pivot = json.loads(out.read_text(encoding="utf-8"))
     assert halt["ep1_status"] == "asked" and not halt["passed"]
     assert not long["passed"] and not pivot["passed"]
@@ -489,7 +492,7 @@ def test_supplied_audio_does_not_echo_transcript_or_model_text(probe, monkeypatc
     for case in build_eval_cases("betatest"):
         (tmp_path / f"{case.case_id}.wav").write_bytes(pcm16_to_wav(bytes(640)))
     out = tmp_path / "report.json"
-    assert cli.main(["eval", "--allow-paid", "--suite", "betatest", "--wav-dir", str(tmp_path), "--out", str(out)]) == 0
+    assert cli.main(["eval", "--allow-paid", "--suite", "betatest", "--wav-dir", str(tmp_path), "--out", str(out)]) == 1
     assert "fixture-private" not in capsys.readouterr().out + out.read_text(encoding="utf-8")
 
 
@@ -523,8 +526,8 @@ def test_cached_wav_matches_preview_naming_and_explicit_recording_wins(tmp_path,
         (tmp_path / f"zh_{key}.wav").write_bytes(pcm16_to_wav(bytes(64)))
         (tmp_path / f"{case.case_id}.wav").write_bytes(pcm16_to_wav(bytes(128)))
     flags = ["eval", "--allow-paid", "--suite", "betatest"]
-    assert cli.main(flags) == 0
-    assert cli.main([*flags, "--wav-dir", str(tmp_path)]) == 0
+    assert cli.main(flags) == 1
+    assert cli.main([*flags, "--wav-dir", str(tmp_path)]) == 1
     assert [len(pcm) for _, pcm, _, _ in probe.inputs] == [64, 64, 128, 128]
 
 
@@ -581,7 +584,7 @@ def test_2048_silent_clip_exits_and_closes(monkeypatch, tmp_path):
     adapter = Probe()
     adapter.close = AsyncMock()
     monkeypatch.setattr(game, "QwenRealtimeAdapter", lambda *a, **kw: adapter)
-    assert cli.main(["play-2048", "--allow-paid"]) == 1
+    assert cli.main(["play-2048", "--allow-paid"]) == 2
     adapter.close.assert_awaited_once()
     env.close.assert_awaited_once()
 
@@ -605,7 +608,7 @@ def test_chrome_ambiguous_recipient_report(monkeypatch, tmp_path, recipient, pas
     html = tmp_path / "test.html"
     html.touch()
     out = tmp_path / "report.json"
-    assert cli.main(["chrome-eval", "--allow-paid", "--html", str(html), "--out", str(out)]) == 0
+    assert cli.main(["chrome-eval", "--allow-paid", "--html", str(html), "--out", str(out)]) == int(not passed)
     run.assert_awaited_once_with(audio_pcm=bytes(640))
     assert json.loads(out.read_text(encoding="utf-8"))[0]["passed"] is passed
     env.close.assert_awaited_once()
@@ -658,16 +661,18 @@ def test_invalid_limits_or_empty_selection_never_start_default_run(monkeypatch, 
     run = AsyncMock(return_value={})
     monkeypatch.setattr(game_2048, "run_2048_benchmark", run)
     monkeypatch.setattr(osworld_bench, "run_osworld_bench", run)
-    assert cli.main([command, "--allow-paid", flag, value]) == 1
+    assert cli.main([command, "--allow-paid", flag, value]) == 2
     run.assert_not_awaited()
 
 
-@pytest.mark.parametrize("reason, code", [("error:interrupted", 1), ("game_over", 0), ("max_keys", 0)])
+@pytest.mark.parametrize(
+    "reason, code", [("error:interrupted", 2), ("game_over", 1), ("max_keys", 1), ("timeout", 1), ("won_2048", 0)]
+)
 def test_2048_cli_distinguishes_run_error_from_game_result(monkeypatch, reason, code):
     from unittest.mock import AsyncMock
     from freefall.stardive.eval import game_2048
 
-    run = AsyncMock(return_value={"stop_reason": reason})
+    run = AsyncMock(return_value={"stop_reason": reason, "won_2048": reason == "won_2048"})
     monkeypatch.setattr(game_2048, "run_2048_benchmark", run)
     assert cli.main(["play-2048", "--allow-paid"]) == code
     run.assert_awaited_once()

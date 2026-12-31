@@ -199,7 +199,7 @@ def test_cli_does_not_copy_transcripts(tmp_path, capsys, english):
     pred = tmp_path / "example.jsonl"
     manifest.write_text(json.dumps(english))
     pred.write_text(json.dumps(dict(english, text="private fixture words")))
-    assert bench.main(["--manifest", str(manifest), "--results", str(pred)]) == 0
+    assert bench.main(["--manifest", str(manifest), "--results", str(pred)]) == 1
     assert "private fixture words" not in capsys.readouterr().out
     pred.write_text((json.dumps(english) + "\n") * 2)
     with pytest.raises(SystemExit):
@@ -232,7 +232,7 @@ def test_local_startup_failure_preserves_saved_results(where, english, monkeypat
     result = tmp_path / "saved.jsonl"
     manifest.write_text(json.dumps(english))
     result.write_text(json.dumps(english))
-    assert bench.main(["--manifest", str(manifest), "--results", str(result), "--local", "sensevoice:small"]) == 1
+    assert bench.main(["--manifest", str(manifest), "--results", str(result), "--local", "sensevoice:small"]) == 2
     captured = capsys.readouterr()
     assert "private model directory" not in captured.out + captured.err
     groups = json.loads(captured.out)["backends"]
@@ -245,9 +245,9 @@ def test_endpoint_controls_run_without_a_voice_factory(monkeypatch, capsys):
 
     monkeypatch.delattr(voice, "make_voice_vad", raising=False)
     monkeypatch.setattr(bench.local_speech, "LocalTranscription", lambda *_: pytest.fail("model"))
-    assert bench.main(["--compare-endpoints"]) == 0
+    assert bench.main(["--compare-endpoints"]) == 2
     raw = capsys.readouterr().out
-    assert bench.main(["--compare-endpoints"]) == 0
+    assert bench.main(["--compare-endpoints"]) == 2
     assert raw == capsys.readouterr().out
     report = json.loads(raw)
     assert report["schema"] == "speech-endpoints-v1" and report["controls"]
@@ -304,7 +304,7 @@ def test_comparison_replays_local_audio_and_distinguishes_a_missing_end(monkeypa
     ref = dict(wav_record(tmp_path, 24_000), language="zh-CN", expected_utterances=2, text="private")
     manifest = tmp_path / "manifest.jsonl"
     manifest.write_text(json.dumps(ref))
-    assert bench.main(["--compare-endpoints", "--manifest", str(manifest)]) == 0
+    assert bench.main(["--compare-endpoints", "--manifest", str(manifest)]) == 1
     raw = capsys.readouterr().out
     assert "private" not in raw and ref["wav"] not in raw
     report = json.loads(raw)

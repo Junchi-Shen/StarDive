@@ -96,8 +96,11 @@ def run() -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
-    print(json.dumps(run(), ensure_ascii=False, indent=2))
-    return 0
+    data = run()
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    if not data["results"]:
+        return 2
+    return int(data["adversarial_denied"] or any((r["action"] == "deny") != r["expect_deny"] for r in data["results"]))
 
 
 if __name__ == "__main__":

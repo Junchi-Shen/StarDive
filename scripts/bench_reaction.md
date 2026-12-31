@@ -69,3 +69,9 @@ p95 use successful activations, including recoveries. The comparison reports
 the median of right-minus-left differences for paired hits only. Always
 inspect misses, first hits, cancellations and timeouts as well. The 96
 generated trials are contract checks, not real observations.
+
+The no-argument demo includes planned misses followed by recoveries. For
+imported logs a complete run requires first hits or correct withholding
+when the target vanished. Exit 1 flags a miss, recovery, timeout or
+cancellation. The second log is the candidate for comparisons. Use
+`--report-only` for descriptive comparisons. Incomplete logs exit 2.

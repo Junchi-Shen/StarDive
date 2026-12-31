@@ -2053,7 +2053,10 @@ class QwenDirectLiveAgent:
             prompt = prompt.replace(
                 "- click X Y",
                 "- open APP_NAME (仅限已安装应用的名称，禁止路径、链接、脚本或文件夹)\n- click X Y",
-            ) + (f"{next_rule}. 需打开/切换具名应用时单独输出 open 应用名；访问网页先 open 浏览器再操作。\n")
+            ) + (
+                f"{next_rule}. 需打开/切换具名应用时单独输出 open 应用名；访问网页先 open 浏览器再操作。"
+                "等待新画面核实目标后再继续，结果未知不要重试。\n"
+            )
             next_rule += 1
         prompt += (
             f"{next_rule}. 离散列表/网格移动优先用方向键或快捷键；若 drag/scroll 无变化，改用键盘导航或聚焦内容区。\n"

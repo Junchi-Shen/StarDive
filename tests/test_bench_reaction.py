@@ -139,7 +139,9 @@ def test_cli_roundtrip(tmp_path, capsys):
     assert bench.main(["--emit-demo", "11"]) == 0
     path = tmp_path / "fixture.jsonl"
     path.write_text(capsys.readouterr().out, encoding="utf-8")
-    assert bench.main([str(path), "--compare", str(path)]) == 0
+    assert bench.main([str(path), "--compare", str(path)]) == 1
+    assert '"paired_hits": 72' in capsys.readouterr().out
+    assert bench.main([str(path), "--compare", str(path), "--report-only"]) == 0
     assert '"paired_hits": 72' in capsys.readouterr().out
 
 

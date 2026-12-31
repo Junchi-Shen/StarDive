@@ -26,7 +26,10 @@ def finish(result=None, raises=None, monkeypatch=None):
 
         try:
             await session.plan(SimpleNamespace(run=fake_run, cfg=SimpleNamespace(mode="drive"), said=[]), task)
-            errors = [c.kwargs for c in session.emit.await_args_list if c.args == ("error",)]
+            errors = [c.kwargs.copy() for c in session.emit.await_args_list if c.args == ("error",)]
+            # plan() supplies the task binding. Session.emit adds wire categories downstream.
+            for error in errors:
+                assert error.pop("task_id") == task.id
             return errors, session.tasks.notes(task.id), session.describe(session.tasks.get(task.id))["state"]
         finally:
             await session.close()

@@ -56,3 +56,12 @@ cache is available. With neither option the expected source is `synthetic`.
 A valid report can contain failed
 cases. Keep reports private. If cleanup fails, use the printed run ID to
 check the temporary env and audio paths on the selected host.
+
+## Score and retrieval
+
+The Windows helper requests a complete report in measurement mode so that
+a failing score can still be downloaded. The local wrapper checks the
+requested routes, case IDs, outcome types, totals and source before returning.
+A complete but unsuccessful evaluation exits 1. An invalid report or
+unconfirmed transfer or cleanup exits 2. A reachability probe checks only
+the connection.

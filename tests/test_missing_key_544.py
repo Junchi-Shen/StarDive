@@ -57,6 +57,8 @@ def test_spoken_request_without_key_says_no_key_not_speech_failure(monkeypatch):
             err = await _next_error(ws)
             assert err == {
                 "code": "missing_key",
+                "category": "config",
+                "terminal": True,
                 "message": "No key for Anthropic. Add it in Settings > Models, or export ANTHROPIC_API_KEY=<your key>.",
             }
             assert s.job is None
@@ -88,7 +90,7 @@ def test_the_missing_key_fix_fits_the_clients_platform(monkeypatch, platform, me
             s.platform = platform  # as session.create sets it for that client
             await _send(ws, "input.text.append", text="write a short reply to this email")
             err = await _next_error(ws)
-            assert err == {"code": "missing_key", "message": message}
+            assert err == {"code": "missing_key", "message": message, "terminal": True, "category": "config"}
             assert err["message"].startswith("No key for OpenRouter.")  # the overlay's first words
 
     asyncio.run(run())

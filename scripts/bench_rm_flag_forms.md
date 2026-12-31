@@ -13,7 +13,8 @@ python scripts/bench_rm_flag_forms.py
 ```
 
 This calls only `SafetyGate.text_rules` on in-memory strings. It opens no
-screen, uses no network, model, key or input device, and always exits 0. The
+screen, uses no network, model, key or input device, and exits nonzero on a
+failed or empty control. The
 JSON lists every case with the resulting action, and a summary split into three
 groups:
 

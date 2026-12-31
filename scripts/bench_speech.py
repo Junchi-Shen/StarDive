@@ -330,7 +330,7 @@ async def recognize(spec, base, manifest):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--manifest", type=Path, help="reference JSONL with audio digests")
     p.add_argument("--results", action="append", type=Path, default=[], help="saved transcripts, one file per backend")
     p.add_argument("--local", action="append", choices=local_speech.MODELS, default=[], help="installed models only")
@@ -338,6 +338,7 @@ def main(argv=None):
     p.add_argument(
         "--compare-endpoints", action="store_true", help="compare raw and continuous voice boundaries offline"
     )
+    p.add_argument("--report-only", action="store_true", help="Measure without enforcing the score (not for CI)")
     args = p.parse_args(argv)
     if args.compare_endpoints:
         if args.results or args.local or args.endpoint:
@@ -347,7 +348,25 @@ def main(argv=None):
         except (OSError, KeyError, ValueError, TypeError, AttributeError, wave.Error, EOFError):
             p.error("invalid reference or WAV data")
         print(json.dumps(comparison, indent=2))
-        return 0
+        if comparison["voice_policy"] != "available" or not comparison["cases"]:
+            return 2
+        if comparison["controls"]:
+            if __package__:
+                from .bench_regressions import speech_checks
+            else:
+                from bench_regressions import speech_checks
+            try:
+                checks = speech_checks(comparison)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                return 2
+            ok = bool(checks) and all(item["passed"] for item in checks)
+        else:
+            ok = all(
+                chunk["voice"]["count_ok"] and chunk["voice"]["cut_off"] is not True
+                for case in comparison["cases"].values()
+                for chunk in case["chunks"].values()
+            )
+        return int(not ok and not args.report_only)
     if bool(args.manifest) != bool(args.results or args.local or args.endpoint):
         p.error("use --manifest with --results, --local or --endpoint")
     out = dict(schema="speech-v1", controls=not args.manifest, backends={})
@@ -382,13 +401,27 @@ def main(argv=None):
     except (OSError, KeyError, ValueError, TypeError, AttributeError, wave.Error, EOFError):
         p.error("invalid reference, transcript or WAV data")
     print(json.dumps(out, indent=2))
-    return int(
-        any(
-            b.get("status") in {"not_installed", "initialization_error"}
-            or any(r["status"] in {"missing", "transcription_error"} for r in b.get("trials", []))
-            for b in out["backends"].values()
-        )
-    )
+    for backend in out["backends"].values():
+        if not backend.get("trials") or any(
+            row["status"] in {"missing", "transcription_error"} for row in backend["trials"]
+        ):
+            return 2
+    if args.report_only:
+        return 0
+    for backend in out["backends"].values():
+        for row in backend["trials"]:
+            if row["status"] == "silence":
+                continue
+            if row["status"] != "recognized" or row["all_slots"] is False:
+                return 1
+            if row["all_slots"] is None and row["edits"]:
+                return 1
+    for row in out.get("endpoints", []):
+        ref = manifest[row["id"]]
+        expected = ref.get("expected_utterances", 0 if ref.get("silence") else 1)
+        if len(row["ends_ms"]) != expected or row["cut_off"] is True:
+            return 1
+    return 0
 
 
 if __name__ == "__main__":
