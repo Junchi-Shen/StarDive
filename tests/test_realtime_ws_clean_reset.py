@@ -628,7 +628,9 @@ def test_zero_side_effect_preemption_runs_clean_independent_turn_with_safe_fragm
         )
         async with _native_live(monkeypatch, [peer1, peer2], client=client) as (agent, _, mic, dial):
             await mic.feed(12, VOICE)
-            await _until(lambda: agent.native_vad.active is not None and agent.native_vad.active.transcript == "帮我算一下")
+            await _until(
+                lambda: agent.native_vad.active is not None and agent.native_vad.active.transcript == "帮我算一下"
+            )
             turn1 = agent.native_vad.active
             assert turn1 is not None and turn1.session_task is not None
 
@@ -766,9 +768,7 @@ def test_independent_voice_turn_clears_stale_ltm_recall_query_and_step1_keeps_cl
             orig_ltm_block = agent.context.long_term_memory_block
 
             def spy_ltm_block(*, query=None, frontmost_app=None, max_chars=900):
-                observed_queries.append(
-                    agent.context._ltm_recall_query if query is None else query
-                )
+                observed_queries.append(agent.context._ltm_recall_query if query is None else query)
                 return orig_ltm_block(query=query, frontmost_app=frontmost_app, max_chars=max_chars)
 
             monkeypatch.setattr(agent.context, "long_term_memory_block", spy_ltm_block)
@@ -1117,7 +1117,9 @@ def test_pr1026_post_review_compat_telemetry_pending_turn_and_confirm_guard(monk
         client_p = _client(monkeypatch)
         peer_p = _DashScopeImageUsagePeer(vad_replies=[], vad_trigger_audio_bytes=3200)
         async with _native_live(monkeypatch, [peer_p], client=client_p) as (agent, _, _mic, _dials):
-            turn_pending = NativeVoiceTurn(key=(1, 101), authority=agent._capture_authority(), onset_ts=0.0, barge_in=False)
+            turn_pending = NativeVoiceTurn(
+                key=(1, 101), authority=agent._capture_authority(), onset_ts=0.0, barge_in=False
+            )
             task = agent.native_vad.start_run_task(turn_pending)
             agent._active_turn = task
             # Even if `get_coro` yields a dummy object without `cr_frame`, candidate is still resolved.

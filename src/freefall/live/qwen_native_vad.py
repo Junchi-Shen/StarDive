@@ -852,11 +852,7 @@ class QwenNativeVadDuplex:
         self.epoch += 1
         self._ws_serial += 1
         if not self._closed:
-            ws_retire = asyncio.create_task(
-                self.agent.adapter.retire_socket(
-                    abort=True, preserve_goal=keep_goal
-                )
-            )
+            ws_retire = asyncio.create_task(self.agent.adapter.retire_socket(abort=True, preserve_goal=keep_goal))
             self._track_cleanup(ws_retire)
 
     async def close(self) -> None:
