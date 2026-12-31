@@ -675,7 +675,14 @@ class TaskProgress:
             return norm_verbs[idx] if idx < len(norm_verbs) else ""
 
         def _is_replan_receipt(idx: int, entry: str, status: str) -> bool:
-            if status in ("stale_target", "stale_context", "skipped_roi_mutated", "done_needs_hires_verify"):
+            if status in (
+                "stale_target",
+                "stale_context",
+                "skipped_roi_mutated",
+                "done_needs_hires_verify",
+                "focus_in_recipient_field",
+                "no_change_done_retry",
+            ):
                 return True
             if status.startswith("skipped_roi_mutated("):
                 return True
