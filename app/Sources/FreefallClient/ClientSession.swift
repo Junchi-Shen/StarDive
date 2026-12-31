@@ -755,6 +755,7 @@ public final class ClientSession {
     }
 
     func endDisplaySharing(_ code: String) {
+        logger.log(.capture, level: .warning, "display sharing ended reason=\(code)")
         clearFrameHistory()
         events.log("capture: " + code)
         close()
@@ -808,6 +809,8 @@ public final class ClientSession {
                         // late frame and let captureStopped + screensWoke recover.
                         return
                     } else {
+                        self.logger.log(.capture, level: .warning,
+                                        "frame rejected: shared display mismatch frame_display=\(f.display.id) expected_display=\(source.options.displayID)")
                         self.endDisplaySharing("display_changed")
                     }
                     return
@@ -1139,16 +1142,21 @@ public final class ClientSession {
         logger.log(.capture, level: .error,
                    "capture start failed domain=\(cause.domain) code=\(cause.code) permitted=\(permitted) restarts=\(captureRestarts) interruption=\(interruption?.sharingCode ?? "none")")
         events.log("capture failed: \(cause.domain) (\(cause.code))")
-        if captureRestarts > 0, permitted, !closed {
-            // Restarting after a system stop: the display may sleep or not be
-            // back yet. Try again instead of reporting what the user cannot
-            // fix, and report only after about a minute of tries.
+        if interruption == nil, permitted, !closed {
+            let initialStart = captureRestarts == 0
+            // Restarting after a system stop or a transient start failure: the
+            // display may sleep or not be back yet. Try again automatically,
+            // and suppress mid-session restart banners until about a minute of
+            // tries while still reporting an initial start failure immediately.
             if screensAsleep {
+                captureRestarts = max(captureRestarts, 1)
                 events.log("capture: waiting for the displays to wake")
                 return
             }
-            scheduleCaptureRestart(of: source, why: "capture: restart failed")
-            guard captureRestarts > 6 else { return }
+            scheduleCaptureRestart(of: source, why: initialStart ? "capture: start failed" : "capture: restart failed")
+            if !initialStart {
+                guard captureRestarts > 6 else { return }
+            }
         }
         // Avoid repeating identical capture-start failure banners across retries.
         guard lastCaptureFailure != message else { return }
@@ -1860,9 +1868,11 @@ public final class ClientSession {
         if why != nil { permissionFrames.reset(at: clock.now()) }
         framesHeld = why.map { ($0, since) }
         if let why {
+            logger.log(.capture, level: .warning, "frames held reason=\(why)")
             events.log("frames held for \(Int(clock.now() - since)) s: \(why.rawValue)")
             overlay?.model.showError(CompanionNotice.screenHold(why.rawValue).short)
         } else {
+            logger.log(.capture, level: .info, "frames hold cleared")
             events.log("frames flow again")
         }
         reports.last = nil  // report the change now

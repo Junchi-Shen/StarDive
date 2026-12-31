@@ -2484,3 +2484,556 @@ def test_native_vad_voice_delivers_calc_and_schedule_guidance_on_step1_and_cruis
     # Cruise frame (non-ROI) also carries focus_note on wire.
     assert "当前焦点控件" in sched_texts[0]
     assert "仍在收件人/地址栏内" in sched_texts[0]
+
+
+def test_itinerary_slow_brain_routing_midturn_pre_click_done_and_hollow_done_guard(monkeypatch):
+    """Problem 1 regressions:
+    1. Structured itinerary/planning routes to slow_brain without auto-inserting into foreground chat,
+       while keeping calendar time-picker and live ticket/price lookup on fast desktop control.
+    2. Mid-turn `click -> scheduled_inspect` followed by `done` (even containing '没有问题') is intercepted.
+    3. Hollow-promise / 0-action fake-deliverable `done` is intercepted once via `hollow_done_retry`.
+    """
+    from freefall.stardive.focus_policy import looks_like_hollow_deliverable_done, looks_like_hollow_promise_done
+    from freefall.stardive.slow_brain import (
+        SLOW_BRAIN_SYSTEM_PROMPT,
+        is_slow_brain_qa_intent,
+        should_auto_insert_slow_reply,
+    )
+
+    assert is_slow_brain_qa_intent("给我制定一个5天4晚的北京去成都的行程") is True
+    assert is_slow_brain_qa_intent("帮我规划一份7天日本关西自由行攻略") is True
+    assert is_slow_brain_qa_intent("帮我把上面的会议纪要详细总结一下") is True
+    assert is_slow_brain_qa_intent("帮我安排明天下午3点到4点的会议") is False
+    assert is_slow_brain_qa_intent("帮我查一下明天北京去成都的实时机票价格") is False
+    assert is_slow_brain_qa_intent("打开浏览器帮我制定一个5天4晚的北京去成都的行程") is False
+    assert is_slow_brain_qa_intent("把5天4晚的北京去成都行程发给林清河") is False
+    assert should_auto_insert_slow_reply("给我制定一个5天4晚的北京去成都的行程", frontmost_app="Feishu") is False
+    assert should_auto_insert_slow_reply("把5天4晚北京去成都的行程写进备忘录", frontmost_app="Notes") is True
+    assert "严禁编造实时" in SLOW_BRAIN_SYSTEM_PROMPT
+
+    assert looks_like_hollow_promise_done("好的，我马上帮您制定5天4晚的北京去成都行程") is True
+    assert looks_like_hollow_promise_done("正在为您规划行程，请稍等") is True
+    assert looks_like_hollow_deliverable_done("已为您制定好5天4晚的北京去成都行程。") is True
+    assert looks_like_hollow_promise_done("已完成") is False
+    assert looks_like_hollow_deliverable_done("已完成") is False
+
+    for code in ("hollow_done_retry", "user_utterance_echo_in_type", "done_needs_hires_verify"):
+        line = format_agent_trace(
+            agent="stardive", sid="aa11bb22", ev="step", verbs=["done"], ctrl="observe", rcpt=[code]
+        )
+        assert sanitize_agent_trace_line(line) is not None
+
+    async def run_hollow_and_midturn():
+        class _SimpleWS:
+            def __init__(self, holder: list[Session | None]) -> None:
+                self.holder = holder
+                self.cmds: list[str] = []
+
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                s = self.holder[0]
+                if s is None:
+                    return
+                loop = asyncio.get_running_loop()
+                mtype = msg.get("type")
+                if mtype == "frame.request":
+                    reg = (msg.get("data") or {}).get("region")
+                    nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                    ts = s.clock.now() + 0.01
+                    img = _solid_frame((80, 90, 100), size=(992, 640) if reg else (1376, 896))
+                    meta: dict = {
+                        "seq": nseq,
+                        "width": 992 if reg else 1376,
+                        "height": 640 if reg else 896,
+                        "display": 1,
+                        "scale": 2,
+                        "captured": ts,
+                    }
+                    if reg:
+                        meta["crop_region"] = [float(v) for v in reg]
+                    loop.call_soon(s.media, HEADER.pack(1, ts, nseq) + img)
+                    loop.call_soon(
+                        lambda m=meta, t=ts: asyncio.create_task(
+                            s.receive(
+                                json.dumps(
+                                    {
+                                        "type": "media.frame.meta",
+                                        "id": f"m_{m['seq']}",
+                                        "session": s.id,
+                                        "ts": t,
+                                        "data": m,
+                                    }
+                                )
+                            )
+                        )
+                    )
+                elif mtype == "computer.commands":
+                    for item in msg["data"]["cmds"]:
+                        self.cmds.append(item["line"])
+                        ack = {
+                            "type": "computer.command.results",
+                            "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True, "via": "cg"}]},
+                        }
+                        loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(json.dumps(a))))
+                        nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                        ts = s.clock.now() + 0.02
+                        loop.call_soon(s.media, HEADER.pack(1, ts, nseq) + _solid_frame((130 + nseq * 10, 120, 110)))
+                        loop.call_soon(
+                            lambda sq=nseq, t=ts: asyncio.create_task(
+                                s.receive(
+                                    json.dumps(
+                                        {
+                                            "type": "media.frame.meta",
+                                            "id": f"m_{sq}",
+                                            "session": s.id,
+                                            "ts": t,
+                                            "data": {
+                                                "seq": sq,
+                                                "width": 1024,
+                                                "height": 640,
+                                                "display": 1,
+                                                "scale": 2,
+                                                "captured": t,
+                                            },
+                                        }
+                                    )
+                                )
+                            )
+                        )
+
+        # Case A: 0-action hollow-promise done gets intercepted once and retried cleanly.
+        h1: list[Session | None] = [None]
+        ws1 = _SimpleWS(h1)
+        s1 = Session(Config(stt="none"), ws1)
+        h1[0] = s1
+        s1.mode = "drive"
+        s1.modes.add("drive")
+        s1.capture_mode = "screen"
+        ad1 = _ScriptedRealtimeAdapter(
+            [
+                "done 好的，我马上帮您制定5天4晚的北京去成都行程\n",
+                "done ## Day 1\n抵达成都，入住春熙路附近并游览太古里。\n",
+            ]
+        )
+        ag1 = QwenDirectLiveAgent(s1, adapter=ad1, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s1.live = ag1
+        await ag1.start()
+        s1.media(HEADER.pack(1, 0.1, 1) + _solid_frame((20, 25, 30)))
+        await s1.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s1.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await ag1._run_utterance(None, "帮我看看怎么安排成都之旅", text_input=True)
+        await ag1.close()
+
+        # Case B: Mid-turn `click -> scheduled_inspect` followed by `done 没有问题，已完成` MUST be intercepted!
+        h2: list[Session | None] = [None]
+        ws2 = _SimpleWS(h2)
+        s2 = Session(Config(stt="none"), ws2)
+        h2[0] = s2
+        s2.mode = "drive"
+        s2.modes.add("drive")
+        s2.capture_mode = "screen"
+        s2.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s2.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        ad2 = _ScriptedRealtimeAdapter(
+            [
+                "key tab\n",  # 1 real command dispatched mid-turn!
+                "click 300 400\n",  # triggers pre_click_roi (`click->scheduled_inspect`)
+                "done 没有问题，已为您点开\n",  # MUST be intercepted even mid-turn and even with '没有问题'!
+                "click 500 500\n",  # executes real click
+                "done 已完成点击\n",
+            ]
+        )
+        ag2 = QwenDirectLiveAgent(s2, adapter=ad2, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s2.live = ag2
+        await ag2.start()
+        s2.media(HEADER.pack(1, 0.1, 1) + _solid_frame((25, 30, 35)))
+        await s2.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s2.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await ag2._run_utterance(None, "切过去并点开详情", text_input=True)
+        await ag2.close()
+        return ad1.texts, ad2.texts, ws2.cmds
+
+    ad1_texts, ad2_texts, ws2_cmds = asyncio.run(run_hollow_and_midturn())
+    assert any("done 是终止指令" in t for t in ad1_texts)
+    assert any("尚未真正执行任何点击" in t for t in ad2_texts)
+    assert any(c.startswith("click ") for c in ws2_cmds)
+
+
+def test_user_utterance_echo_in_type_blocked_and_followup_readonly():
+    """Problem 2 regressions:
+    - Assistant-directed questions, corrections, and command shells are never typed into external chat/editor apps.
+    - Pure follow-up questions about assistant output (`为什么你的综艺只有国内的...`) route to read-only.
+    - Info-gathering queries do not auto-insert slow-brain output into foreground chat apps.
+    """
+    from freefall.stardive.focus_policy import should_block_user_utterance_echo_in_type
+    from freefall.stardive.intent import is_readonly_intent
+    from freefall.stardive.slow_brain import should_auto_insert_slow_reply
+
+    assert is_readonly_intent("为什么你的综艺只有国内的综艺，没有国外的综艺？") is True
+    assert should_auto_insert_slow_reply("详细整理一份2026年全年中美新闻", frontmost_app="Feishu") is False
+
+    assert should_block_user_utterance_echo_in_type("为什么你的综艺只有国内的综艺，没有国外的综艺？") is True
+    assert should_block_user_utterance_echo_in_type("给我找一下26年全年的美国跟中国之间的所有的新闻") is True
+    assert (
+        should_block_user_utterance_echo_in_type("不是的，我让你整理，你现在给我搜集26年全年美国跟中国之间的所有新闻")
+        is True
+    )
+    assert should_block_user_utterance_echo_in_type("2026 中美新闻", focus_kind="search") is False
+    assert should_block_user_utterance_echo_in_type("林清河你好，祝你新年快乐", focus_kind="text") is False
+    assert (
+        should_block_user_utterance_echo_in_type(
+            "明天下午三点开会",
+            goal_text="帮我发给林清河：明天下午三点开会",
+            focus_kind="text",
+        )
+        is False
+    )
+
+    async def run():
+        dispatched: list[str] = []
+
+        class _ChatWS:
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                if msg.get("type") == "computer.commands":
+                    for item in msg["data"]["cmds"]:
+                        dispatched.append(item["line"])
+
+        s = Session(Config(stt="none"), _ChatWS())
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        s.state = {"frontmost_app": "Feishu", "ax_focus": {"role": "AXTextArea", "title": "发消息"}}
+        adapter = _ScriptedRealtimeAdapter(
+            [
+                "type 不是的，我让你整理，你现在给我搜集26年全年美国跟中国之间的所有新闻\n",
+                "done 明白，我将在浏览器中为您检索并整理2026年中美相关新闻。\n",
+            ]
+        )
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s.live = agent
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((30, 35, 40)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await agent._run_utterance(
+            None,
+            "不是的，我让你整理，你现在给我搜集26年全年美国跟中国之间的所有新闻",
+            text_input=True,
+        )
+        await agent.close()
+        return dispatched, adapter.texts
+
+    dispatched, texts = asyncio.run(run())
+    assert dispatched == [], f"User correction must never be typed into chat: {dispatched}"
+    assert any("原样 type 进外部应用的输入框" in t for t in texts)
+
+
+def test_invoice_audit_skipped_roi_mutated_exits_to_fullscreen_hires_and_guards_done(monkeypatch):
+    """Problem 3 regressions:
+    - Multi-attachment invoice/approval review stays actionable (not readonly) and injects `audit_note`.
+    - An in-ROI click vetoed with `skipped_roi_mutated` immediately exits the stale ROI to full-screen high-res
+      instead of staying locked in `sticky_roi`, and an immediate `done` after `skipped_roi_mutated` on cruise/ROI
+      is intercepted once for full-screen high-res verification.
+    """
+    import brain_host
+    from freefall.stardive.focus_policy import is_document_audit_or_review_goal
+    from freefall.stardive.intent import is_readonly_intent
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+    assert is_document_audit_or_review_goal("看一下我飞书里的发票报销审批") is True
+    assert is_document_audit_or_review_goal("帮我核对报销单里的全部发票金额") is True
+    assert is_document_audit_or_review_goal("打开浏览器搜索新闻") is False
+    assert is_readonly_intent("看一下我飞书里的发票报销审批") is False
+
+    async def run():
+        holder: list[Session | None] = [None]
+        frame_reqs: list[dict] = []
+
+        class _InvoiceWS:
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                s = holder[0]
+                if s is None:
+                    return
+                loop = asyncio.get_running_loop()
+                if msg.get("type") == "frame.request":
+                    req = dict(msg.get("data") or {})
+                    frame_reqs.append(req)
+                    reg = req.get("region")
+                    nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                    ts = s.clock.now() + 0.01
+                    img = _solid_frame((90 + nseq * 10, 100, 110), size=(992, 640) if reg else (1376, 896))
+                    meta: dict = {
+                        "seq": nseq,
+                        "width": 992 if reg else 1376,
+                        "height": 640 if reg else 896,
+                        "display": 1,
+                        "scale": 2,
+                        "captured": ts,
+                    }
+                    if reg:
+                        meta["crop_region"] = [float(v) for v in reg]
+                    loop.call_soon(s.media, HEADER.pack(1, ts, nseq) + img)
+                    loop.call_soon(
+                        lambda m=meta, t=ts: asyncio.create_task(
+                            s.receive(
+                                json.dumps(
+                                    {
+                                        "type": "media.frame.meta",
+                                        "id": f"m_{m['seq']}",
+                                        "session": s.id,
+                                        "ts": t,
+                                        "data": m,
+                                    }
+                                )
+                            )
+                        )
+                    )
+
+        ws = _InvoiceWS()
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        s.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        adapter = _ScriptedRealtimeAdapter(
+            [
+                "click 300 400\n",  # step 0 (cruise) -> pre_click_roi (L1 crop)
+                "click 500 500\n",  # step 1 (roi=1) -> mocked skipped_roi_mutated -> MUST exit ROI to full-screen inspect!
+                "done 已核对金额为 120 元\n",  # step 2 (full-screen inspect) -> passes cleanly
+            ]
+        )
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=True, heartbeat_s=0.1)
+        s.live = agent
+        orig_dispatch = agent._dispatch_dsl
+
+        async def _fake_dispatch(cmd, *args, **kwargs):
+            if cmd.verb == "click":
+                return "skipped_roi_mutated(0.42)", "observe"
+            return await orig_dispatch(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(agent, "_dispatch_dsl", _fake_dispatch)
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((30, 35, 40)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await agent._run_utterance(None, "看一下我飞书里的发票报销审批", text_input=True)
+        await agent.close()
+        return frame_reqs, adapter.texts
+
+    frame_reqs, texts = asyncio.run(run())
+    assert any("多附件单据/审批/票据核对要点" in t for t in texts)
+    # Req 0 was L1 ROI crop; Req 1 after `skipped_roi_mutated` MUST be full-screen high-res (no region)!
+    assert len(frame_reqs) >= 2
+    assert frame_reqs[0].get("region") is not None
+    assert frame_reqs[1].get("region") is None
+    assert any("已切回全屏高清视图" in t for t in texts)
+
+
+def test_game_browser_fallback_fast_lane_and_repeated_roi_echo_exits_to_fullscreen(monkeypatch):
+    """Problem 5 regressions:
+    1. Rule 10 (macOS + Windows) and `open_not_found` guide `open 浏览器` for uninstalled games/online tools.
+    2. `match_fast_lane("打开浏览器")` maps cleanly to `open 浏览器`, and fast-lane `open` returning
+       `open_not_found` hands back to cloud model (`return False`) instead of dead-ending.
+    3. Consecutive `roi_coord_frame_mismatch` stays in ROI on hit 1 (without echoing wrong fullscreen digits)
+       and exits cleanly to full-screen high-res on hit 2 (preventing silent double-remapped misclicks).
+    """
+    from freefall.stardive.fast_lane import match_fast_lane
+
+    matched, _ = match_fast_lane("打开浏览器", mode="drive", platform="macos", app=None, last_scroll=None)
+    assert matched is not None and matched.kind == "open" and matched.text == "浏览器"
+
+    async def run():
+        holder: list[Session | None] = [None]
+        frame_reqs: list[dict] = []
+        dispatched: list[str] = []
+
+        class _GameAndEchoWS:
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                s = holder[0]
+                if s is None:
+                    return
+                loop = asyncio.get_running_loop()
+                mtype = msg.get("type")
+                if mtype == "frame.request":
+                    req = dict(msg.get("data") or {})
+                    frame_reqs.append(req)
+                    reg = req.get("region")
+                    nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                    ts = s.clock.now() + 0.01
+                    img = _solid_frame((70 + nseq * 10, 80, 90), size=(992, 640) if reg else (1376, 896))
+                    meta: dict = {
+                        "seq": nseq,
+                        "width": 992 if reg else 1376,
+                        "height": 640 if reg else 896,
+                        "display": 1,
+                        "scale": 2,
+                        "captured": ts,
+                    }
+                    if reg:
+                        meta["crop_region"] = [float(v) for v in reg]
+                    loop.call_soon(s.media, HEADER.pack(1, ts, nseq) + img)
+                    loop.call_soon(
+                        lambda m=meta, t=ts: asyncio.create_task(
+                            s.receive(
+                                json.dumps(
+                                    {
+                                        "type": "media.frame.meta",
+                                        "id": f"m_{m['seq']}",
+                                        "session": s.id,
+                                        "ts": t,
+                                        "data": m,
+                                    }
+                                )
+                            )
+                        )
+                    )
+                elif mtype == "computer.commands":
+                    for item in msg["data"]["cmds"]:
+                        line = item["line"]
+                        dispatched.append(line)
+                        if line.startswith("open "):
+                            res = {
+                                "cmd_id": item["cmd_id"],
+                                "ok": False,
+                                "error": "open_not_found",
+                                "not_executed": True,
+                            }
+                        else:
+                            res = {"cmd_id": item["cmd_id"], "ok": True, "via": "cg"}
+                        ack = {"type": "computer.command.results", "data": {"results": [res]}}
+                        loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(json.dumps(a))))
+                        if line.startswith("click "):
+                            nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                            ts = s.clock.now() + 0.02
+                            loop.call_soon(s.media, HEADER.pack(1, ts, nseq) + _solid_frame((180, 190, 200)))
+                            loop.call_soon(
+                                lambda sq=nseq, t=ts: asyncio.create_task(
+                                    s.receive(
+                                        json.dumps(
+                                            {
+                                                "type": "media.frame.meta",
+                                                "id": f"m_{sq}",
+                                                "session": s.id,
+                                                "ts": t,
+                                                "data": {
+                                                    "seq": sq,
+                                                    "width": 1024,
+                                                    "height": 640,
+                                                    "display": 1,
+                                                    "scale": 2,
+                                                    "captured": t,
+                                                },
+                                            }
+                                        )
+                                    )
+                                )
+                            )
+
+        ws = _GameAndEchoWS()
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.local = False
+        s.owner = True
+        s.owner_proof = "verified"
+        s.capture_mode = "screen"
+        s.capabilities.update({"frame.inspect", "frame.inspect.region", "input.open_app", "open.app"})
+        s.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        adapter = _ScriptedRealtimeAdapter(
+            [
+                "click 150 150\n",  # step 0 -> pre_click_roi
+                "click 150 150\n",  # step 1 -> 1st roi_coord_frame_mismatch (stays in ROI)
+                "click 150 150\n",  # step 2 -> 2nd roi_coord_frame_mismatch (MUST exit to full-screen high-res!)
+                "click 150 150\n",  # step 3 -> full-screen click at exact 150,150 (~154, 96 px on 1024x640)!
+                "done 已点击\n",
+            ]
+        )
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s.live = agent
+        import brain_host
+
+        for plat in ("macos", "windows"):
+            brain_host.as_brain_host(monkeypatch, plat)
+            s.platform = plat
+            prompt = agent._effective_base_prompt()
+            assert "open 浏览器" in prompt and "勿盲翻桌面或程序坞" in prompt
+        brain_host.as_brain_host(monkeypatch, "macos")
+        s.platform = "macos"
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((25, 30, 35)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        # Fast-lane open_not_found returns False so cloud model can take over and open browser.
+        handled_fast = await agent._try_local_fast_lane("open Tetris", text_input=True)
+        assert handled_fast is False
+        dispatched.clear()
+        await agent._run_utterance(None, "点左上角图标", text_input=True)
+        await agent.close()
+        return frame_reqs, dispatched, adapter.texts
+
+    frame_reqs, dispatched, texts = asyncio.run(run())
+    # Step 1 stayed in ROI; step 2 exited ROI to full-screen high-res (`region is None`)!
+    assert frame_reqs[0].get("region") is not None
+    assert frame_reqs[1].get("region") is not None
+    assert frame_reqs[2].get("region") is None
+    # Hit 1 prompt must NOT repeat raw wrong '(150, 150)' digits!
+    assert "(150, 150)" not in texts[2]
+    assert "与之前的整屏坐标一致" in texts[2]
+    assert "已切回全屏高清视图" in texts[3]
+    # Exact full-screen click on 1376x896 (full-screen inspect frame): 150/1000 * 1376 = 206, 150/1000 * 896 = 134
+    clicks = [c for c in dispatched if c.startswith("click ")]
+    assert len(clicks) == 1
+    px_x, px_y = [int(v) for v in clicks[0].split()[1:3]]
+    assert abs(px_x - round(0.15 * 1376)) <= 4
+    assert abs(px_y - round(0.15 * 896)) <= 4
