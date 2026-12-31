@@ -399,7 +399,7 @@ def _no_visual_change_hint(cmd: ActionCommand) -> str:
         return (
             "上一步点击已派发但画面零变化（目标可能被顶部浮窗遮挡、未命中图标或输入框已聚焦）。"
             "切勿原地反复点击：找人/搜索优先改用快捷键（macOS 用 key cmd+k 或 key cmd+f，Windows 用 key ctrl+k 或 key ctrl+f），"
-            "输入框已聚焦时直接 type 或 key enter，否则输出 inspect 核对全屏位置。"
+            "输入框已聚焦时直接 type 或 key enter，否则输出 inspect 用全屏高清视图核对位置。"
         )
     return _NO_VISUAL_CHANGE_HINT
 
@@ -779,6 +779,10 @@ class _LiveContext(ContextManager):
         self._scoped_notes = compact_lines_budget("\n".join(scoped), max_chars=1200, leading_newline=True)
 
     def add_note(self, text: str) -> None:
+        # Only an isolated task consumes the scoped copy. Starting one resets it.
+        if self.voice_floor is None:
+            super().add_note(text)
+            return
         safe = redact_memory_text(text, limit=400)
         super().add_note(text)
         if safe:
@@ -1097,10 +1101,11 @@ class _LiveContext(ContextManager):
         self._notes_seq += 1
         self._note_log_tail.append((self._notes_seq, note))
         self._live_notes = compact_lines_budget(f"{self._live_notes}\n{note}", max_chars=1200, leading_newline=True)
-        self._scoped_note_lines.append(note)
-        self._scoped_notes = compact_lines_budget(
-            "\n".join(self._scoped_note_lines), max_chars=1200, leading_newline=True
-        )
+        if self.voice_floor is not None:
+            self._scoped_note_lines.append(note)
+            self._scoped_notes = compact_lines_budget(
+                "\n".join(self._scoped_note_lines), max_chars=1200, leading_newline=True
+            )
         self._durable_rev += 1
         self._enqueue_write(
             None,
@@ -2015,7 +2020,7 @@ class QwenDirectLiveAgent:
             return prompt
         return prompt[:start] + prompt[end:]
 
-    def _effective_base_prompt(self, *, user_hint: str = "") -> str:
+    def _effective_base_prompt(self, *, user_hint: str = "", voice_turn: bool = False) -> str:
         if self._custom_system_prompt is not None:
             return self._custom_system_prompt
         platform = resolve_platform(getattr(self.s, "platform", None))
@@ -2034,7 +2039,9 @@ class QwenDirectLiveAgent:
             find_shortcut = "key ctrl+f"
             bottom_shortcut = "key ctrl+end / key end"
         base_prompt = DEFAULT_SYSTEM_PROMPT
-        if not self._needs_contact_homophone_prompt(user_hint):
+        # Standby already includes voice disambiguation. Removing that block on a late
+        # transcript would clear an in-flight audio buffer and resend the same PCM.
+        if not voice_turn and not self._needs_contact_homophone_prompt(user_hint):
             base_prompt = self._strip_voice_homophone_block(base_prompt)
         prompt = base_prompt.replace("- key COMBO", key_hint)
         if self._needs_copy_region_prompt(user_hint):
@@ -2045,15 +2052,18 @@ class QwenDirectLiveAgent:
         prompt += (
             "9. 巡航帧（cruise）是低清预览图，在任意步骤读取小字或密集控件前采用逐级聚焦："
             "先在整屏定位区域并进入局部高清聚焦（默认停留在当前局部高清视图内连续操作与核对）；"
-            "仍看不清时用 inspect X Y W H（宽表格将行名与目标单元格一起框进）或 inspect X Y 下钻；"
-            "目标不在当前框内严禁猜测，输出 inspect 返回上一层；完成后核对主显示区实际结果再输出 done。\n"
+            "仍看不清时主动输出 inspect X Y W H（宽表格将行名与目标单元格一起框进）或 inspect X Y 下钻；"
+            "目标不在当前框内严禁猜测，输出 inspect 返回上一层或全屏高清视图；完成后核对主显示区实际结果再输出 done。\n"
         )
         next_rule = 10
         if self._can_open():
             prompt = prompt.replace(
                 "- click X Y",
                 "- open APP_NAME (仅限已安装应用的名称，禁止路径、链接、脚本或文件夹)\n- click X Y",
-            ) + (f"{next_rule}. 需打开/切换具名应用时单独输出 open 应用名；访问网页先 open 浏览器再操作。\n")
+            ) + (
+                f"{next_rule}. 需打开/切换具名应用时单独输出 open 应用名；访问网页先 open 浏览器再操作。"
+                "等待新画面核实目标后再继续，结果未知不要重试。\n"
+            )
             next_rule += 1
         prompt += (
             f"{next_rule}. 离散列表/网格移动优先用方向键或快捷键；若 drag/scroll 无变化，改用键盘导航或聚焦内容区。\n"
@@ -4816,7 +4826,9 @@ class QwenDirectLiveAgent:
         pending_prestreamed = prestreamed_audio
         pending_text = user_note
         prompt_hint = user_note or local_transcript or ""
-        base_prompt = self._effective_base_prompt(user_hint=prompt_hint)
+        base_prompt = self._effective_base_prompt(
+            user_hint=prompt_hint, voice_turn=not text_input and bool(audio_pcm or native_vad_turn is not None)
+        )
         if base_prompt != self.context.system_prompt:
             self.context.system_prompt = base_prompt
             update_prompt = getattr(self.adapter, "update_system_prompt", None)
