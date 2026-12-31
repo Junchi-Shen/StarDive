@@ -50,7 +50,10 @@ PYTHONPATH=/path/to/voice-checkout/src python scripts/bench_speech.py --compare-
 ```
 
 The endpoint comparison checks the production policy. An unavailable
-factory exits 2. On fixed controls it rechecks each observed boundary
+factory exits 2. A custom comparison requires one voice result per recording
+at each of 20, 30 and 40 ms. Single-size replay requires exactly one row per
+recording, including silence. Incomplete evidence exits 2 even with
+`--report-only`. On fixed controls it rechecks each observed boundary
 against the expected speech intervals. Raw energy measurements are the
 comparison group and may include intentional splits. A Python check for
 #1017 can also use the parsed JSON directly.

@@ -383,3 +383,54 @@ def test_comparison_uses_real_voice_file_packets_and_preserves_legacy_rounding(h
     assert trial["voice"]["ends_ms"] == asyncio.run(actual_ends(factory(hz, "zh")))
     assert len(trial["voice"]["ends_ms"]) == 1
     assert legacy["ends_ms"] == [990.748, 2101.587]  # preserve the old report
+
+
+@pytest.mark.parametrize("report_only", [False, True])
+@pytest.mark.parametrize("missing", ["empty", "partial", "no_voice", "wrong_id"])
+def test_custom_endpoint_comparison_requires_all_chunks(tmp_path, monkeypatch, report_only, missing):
+    ref = wav_record(tmp_path, 24000)
+    manifest = tmp_path / "refs.jsonl"
+    manifest.write_text(json.dumps(ref), encoding="utf-8")
+    trial = {"voice": {"count_ok": True, "cut_off": False}}
+    chunks = dict.fromkeys(("20", "30", "40"), trial)
+    result = {"controls": False, "voice_policy": "available", "cases": {"test": {"chunks": chunks}}}
+    monkeypatch.setattr(bench, "compare_endpoints", lambda _: result)
+    args = ["--compare-endpoints", "--manifest", str(manifest)]
+    if report_only:
+        args.append("--report-only")
+    assert bench.main(args) == 0
+    if missing == "empty":
+        chunks.clear()
+    elif missing == "partial":
+        del chunks["30"]
+    elif missing == "wrong_id":
+        result["cases"] = {"unplanned": {"chunks": chunks}}
+    else:
+        chunks["20"] = {"voice": None}
+    assert bench.main(args) == 2
+
+
+@pytest.mark.parametrize("report_only", [False, True])
+def test_single_endpoint_requires_exactly_one_row_for_each_recording(tmp_path, monkeypatch, report_only):
+    ref = wav_record(tmp_path, 24000)
+    manifest = tmp_path / "refs.jsonl"
+    manifest.write_text(json.dumps(ref), encoding="utf-8")
+    row = {"id": "test", "ends_ms": [1500], "cut_off": False}
+    args = ["--endpoint", "20", "--manifest", str(manifest)]
+    if report_only:
+        args.append("--report-only")
+    found = [row]
+    monkeypatch.setattr(bench, "endpoints", lambda *args: found)
+    assert bench.main(args) == 0
+    for rows in ([], [row, row], [dict(row, id="other")], [{"id": "test"}]):
+        found[:] = rows
+        assert bench.main(args) == 2
+
+
+def test_single_endpoint_keeps_a_record_of_silence(tmp_path, monkeypatch):
+    ref = dict(wav_record(tmp_path, 24000), silence=True, expected_utterances=0)
+    manifest = tmp_path / "refs.jsonl"
+    manifest.write_text(json.dumps(ref), encoding="utf-8")
+    record = {"id": "test", "ends_ms": [], "cut_off": None}
+    monkeypatch.setattr(bench, "endpoints", lambda *args: [record])
+    assert bench.main(["--endpoint", "20", "--manifest", str(manifest)]) == 0

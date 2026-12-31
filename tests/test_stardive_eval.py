@@ -229,6 +229,35 @@ def test_winlab_probe_is_only_ssh(winlab, capsys):
     assert "SSH" in capsys.readouterr().out
 
 
+def test_winlab_validates_the_same_model_aliases_as_the_runner(tmp_path):
+    from scripts.run_stardive_winlab import _check_report
+
+    path = tmp_path / "test-report.json"
+    a = dict(adapter="route", model="example-1.0", adapter_name="local:example-1.0", total=1, passed=1)
+    row = dict(adapter="route", case_id="t", passed=True)
+    data = dict(environment="mock_desktop", audio_source="wav", summaries=[a], cases=[row])
+    path.write_text(json.dumps(data), encoding="utf-8")
+    for selection in (" all ", a["adapter"], a["model"], a["adapter_name"]):
+        assert _check_report(path, {"t"}, "wav", selection)
+    for bad in ("wrong:example-1.0", "route,local:example-1.0", "local:example-1.0,missing"):
+        with pytest.raises(ValueError, match="model selection"):
+            _check_report(path, {"t"}, "wav", bad)
+    del a["adapter_name"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert _check_report(path, {"t"}, "wav", a["model"])
+    with pytest.raises(ValueError, match="model selection"):
+        _check_report(path, {"t"}, "wav", "local:example-1.0")
+
+
+@pytest.mark.parametrize("invalid", [":model", "name:", "one:two:three", "one:model,", "one:two three"])
+def test_winlab_rejects_malformed_adapter_names_before_invoking_anything(winlab, invalid):
+    invoke, calls, flags = winlab
+    with pytest.raises(SystemExit) as exc:
+        invoke(*flags, "--models", invalid)
+    assert exc.value.code == 2
+    assert not calls
+
+
 def test_winlab_preflight_rejects_invalid_inputs(winlab, tmp_path):
     invoke, calls, flags = winlab
     for args in (flags[:-1] + ["missing.py"], flags + ["--wav-dir", str(tmp_path)], flags + ["--models", "a&b"]):
@@ -238,18 +267,19 @@ def test_winlab_preflight_rejects_invalid_inputs(winlab, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "flag,source,lab",
+    "flag,source,lab,models",
     [
-        ("--audio-cache", "cached_synthetic", "D:/winlab"),
-        ("--audio-cache", "cached_synthetic", "D:/Win Lab"),
-        ("--wav-dir", "wav", "D:/Win Lab"),
+        ("--audio-cache", "cached_synthetic", "D:/winlab", "all"),
+        ("--audio-cache", "cached_synthetic", "D:/Win Lab", "probe"),
+        ("--wav-dir", "wav", "D:/Win Lab", "local:probe"),
     ],
 )
-def test_winlab_remote_eval_source(winlab, tmp_path, monkeypatch, probe, flag, source, lab):
+def test_winlab_remote_eval_source(winlab, tmp_path, monkeypatch, probe, flag, source, lab, models):
     import hashlib
     import shutil
 
     invoke, _, flags = winlab
+    probe.name = "local:probe"
     if lab != "D:/winlab":
         with (tmp_path / "host.toml").open("a") as config:
             config.write(f'remote_lab="{lab}"\nremote_repo="D:/Seed Dive"\n')
@@ -289,13 +319,16 @@ def test_winlab_remote_eval_source(winlab, tmp_path, monkeypatch, probe, flag, s
             i = args.index("--out") + 1
             output = PureWindowsPath(args[i])
             args[i] = str(report)
+            assert args[args.index("--models") + 1] == models
             assert cli.main(args) == 0
-            assert json.loads(report.read_text(encoding="utf-8"))["audio_source"] == source
+            data = json.loads(report.read_text(encoding="utf-8"))
+            assert data["audio_source"] == source
+            assert data["summaries"][0]["adapter_name"] == probe.name
         return subprocess.CompletedProcess(cmd, 0, "test", "")
 
     monkeypatch.setattr(subprocess, "run", run)
     # The mock adapter answers every task by asking. Download the report but reject the score.
-    assert invoke(*flags, flag, str(tmp_path)) == 1
+    assert invoke(*flags, flag, str(tmp_path), "--models", f" {models} ") == 1
     assert [len(row[1]) for row in probe.inputs] == [64 if flag == "--audio-cache" else 128] * len(build_eval_cases())
 
 

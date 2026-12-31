@@ -59,6 +59,12 @@ check the temporary env and audio paths on the selected host.
 
 ## Score and retrieval
 
+WinLab accepts `--models` as `all` or a comma-separated list of route labels,
+model IDs or full `provider:model` adapter names. Each selection must identify
+exactly one distinct route. An evaluation summary records its route in
+`adapter`, model ID in `model` and full name in `adapter_name`. Older reports
+can still be checked using the fields they contain.
+
 The Windows helper requests a complete report in measurement mode so that
 a failing score can still be downloaded. The local wrapper checks the
 requested routes, case IDs, outcome types, totals and source before returning.

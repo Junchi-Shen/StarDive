@@ -234,3 +234,13 @@ def test_invalid_display_evidence(change):
     records[0].update(change)
     with pytest.raises(ValueError):
         bench.read(records)
+
+
+@pytest.mark.parametrize("change", ["moved", "replaced"])
+def test_report_only_keeps_planted_demo_mistakes_as_integrity_checks(monkeypatch, change):
+    report, _ = bench.read(bench.demo(1))
+    trial = next(row for row in report["trials"] if row["change"] == change)
+    monkeypatch.setattr(bench, "read", lambda _: (report, None))
+    assert bench.main(["--report-only"]) == 0
+    trial["stale_attempts"] = 0
+    assert bench.main(["--report-only"]) == 1

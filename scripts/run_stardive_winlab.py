@@ -101,12 +101,12 @@ def _check_report(path: Path, case_ids: set[str], source: str, selection: str) -
         or len({summary["adapter"] for summary in summaries}) != len(summaries)
     ):
         raise ValueError("Incomplete remote report")
-    if selection != "all":
+    if selection.strip() != "all":
         from types import SimpleNamespace
 
         from freefall.stardive.eval.verdict import select_adapters
 
-        specs = [(s["adapter"], SimpleNamespace(model=s.get("model"))) for s in summaries]
+        specs = [(s["adapter"], SimpleNamespace(model=s.get("model"), name=s.get("adapter_name"))) for s in summaries]
         if len(select_adapters(specs, selection)) != len(specs):
             raise ValueError("Incomplete remote model selection")
     for summary in summaries:
@@ -149,7 +149,11 @@ def main() -> int:
             ap.error("WinLab evaluation is only available in open-source developer builds")
         if not args.env_file:
             ap.error("--env-file is required for remote evaluation")
-        if not re.fullmatch(r"[a-zA-Z0-9_.-]+(?:,[a-zA-Z0-9_.-]+)*", args.models):
+        # Match route labels, model IDs and provider:model names. Send only
+        # normalized tokens, never arbitrary whitespace or shell punctuation.
+        args.models = ",".join(token.strip() for token in args.models.split(","))
+        part = r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*"
+        if not all(re.fullmatch(rf"{part}(?::{part})?", token) for token in args.models.split(",")):
             ap.error("invalid model list")
         helper = args.helper.expanduser().resolve()
         if not helper.is_file():

@@ -270,6 +270,7 @@ async def run_eval_cli(args) -> int:
         totals = [r["total_ms"] for r in rows if r["total_ms"] > 0]
         summary = {
             "adapter": label,
+            "adapter_name": adapter.name,
             "arch": adapter.arch,
             "model": adapter.model,
             "calibrated": bool(args.calibrate),
