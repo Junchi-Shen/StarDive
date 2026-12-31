@@ -62,6 +62,9 @@ Both enqueue time and callback jitter must stay strictly below 2 ms for every
 sample. The measurement runs once without line tracing. The ordinary suite
 runs the same workload and integrity assertions under coverage in
 `tests/test_lane_c_readonly_and_memory.py`. Either failure blocks the gate.
+The timing comparisons in `tests/test_gate_backtracking.py` also run before
+parallel pytest workers start. They retain the usual line coverage and
+the same limits and failure handling.
 
 Run `make tools` to install the full set. Individual CI targets install only
 their required binaries and share the same pinned Python tools environment
