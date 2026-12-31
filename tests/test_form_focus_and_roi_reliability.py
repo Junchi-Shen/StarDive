@@ -98,8 +98,8 @@ def test_focus_policy_classifies_recipient_subject_search_and_avoids_chat_false_
     for ax in (
         {"role": "AXTextArea", "title": "正文"},
         {"role": "AXWebArea", "title": "邮件内容"},
-        {"role": "AXTextArea", "title": "发消息给 孙宏明"},
-        {"role": "AXTextArea", "title": "发送给 孙宏明"},
+        {"role": "AXTextArea", "title": "发消息给 林清河"},
+        {"role": "AXTextArea", "title": "发送给 林清河"},
         {"role": "AXTextArea", "title": "Message to #general"},
         {"role": "AXTextArea", "title": "Reply to Alice"},
         {"role": "AXTextField", "title": "Go to file"},
@@ -123,12 +123,12 @@ def test_focus_policy_sanitizes_untrusted_title_and_redacts_secrets():
 
 def test_recipient_typing_guard_permits_emails_and_initial_lookup_but_blocks_body_after_selection():
     # Email addresses always allowed
-    assert not should_block_type_in_recipient_field("alice@starixs.com", prior_recipient_selected=True)
-    assert not should_block_type_in_recipient_field("a@starixs.com, b@starixs.com", prior_recipient_selected=True)
+    assert not should_block_type_in_recipient_field("alice@example.com", prior_recipient_selected=True)
+    assert not should_block_type_in_recipient_field("a@example.com, b@example.com", prior_recipient_selected=True)
 
     # Initial short contact lookup allowed before selection
-    assert not should_block_type_in_recipient_field("孙宏明", prior_recipient_selected=False)
-    assert not should_block_type_in_recipient_field("sunhongming", prior_recipient_selected=False)
+    assert not should_block_type_in_recipient_field("林清河", prior_recipient_selected=False)
+    assert not should_block_type_in_recipient_field("linqinghe", prior_recipient_selected=False)
 
     # Prose / body always blocked in recipient field
     assert looks_like_email_body_text("你好，这是今天的项目周报总结。")
@@ -136,10 +136,10 @@ def test_recipient_typing_guard_permits_emails_and_initial_lookup_but_blocks_bod
     assert should_block_type_in_recipient_field("Please review the attached summary", prior_recipient_selected=False)
 
     # Short body text ("测试" / "你好") blocked right after selecting a contact chip
-    assert should_block_type_in_recipient_field("测试", prior_recipient_selected=True, goal_text="给孙宏明发邮件说测试")
+    assert should_block_type_in_recipient_field("测试", prior_recipient_selected=True, goal_text="给林清河发邮件说测试")
     # Multi-recipient goals allow adding another contact
     assert not should_block_type_in_recipient_field(
-        "李若涵", prior_recipient_selected=True, goal_text="发邮件给孙宏明并抄送李若涵"
+        "李若涵", prior_recipient_selected=True, goal_text="发邮件给林清河并抄送李若涵"
     )
 
 
@@ -290,7 +290,7 @@ def test_turn7_recipient_body_guard_blocks_typing_behind_contact_and_exits_roi()
         adapter = _ScriptedRealtimeAdapter(
             [
                 "click 160 120\n",  # step 0 (cruise) -> intercepted by pre_click_roi
-                "type sunhongming\n",  # step 1 (roi=1) -> allowed contact lookup in 收件人
+                "type linqinghe\n",  # step 1 (roi=1) -> allowed contact lookup in 收件人
                 "click 300 260\n",  # step 2 (roi=1) -> select autocomplete contact (focus stays in 收件人)
                 "type 测试一下\n",  # step 3 (roi=1) -> MUST BE BLOCKED (focus_in_recipient_field) & exit ROI!
                 "click 500 650\n",  # step 4 (full-screen inspect!) -> click Body area (focus moves to 正文)
@@ -313,7 +313,7 @@ def test_turn7_recipient_body_guard_blocks_typing_behind_contact_and_exits_roi()
                 }
             )
         )
-        await agent._run_utterance(None, "给孙宏明发邮件写测试一下", text_input=True)
+        await agent._run_utterance(None, "给林清河发邮件写测试一下", text_input=True)
         await agent.close()
         return ws, adapter
 
@@ -329,7 +329,7 @@ def test_turn7_recipient_body_guard_blocks_typing_behind_contact_and_exits_roi()
     # Exact OS commands: typed contact once, clicked autocomplete, clicked body, typed body ONCE (never into 收件人!)
     typed_cmds = [c for c in ws.dispatched if c.startswith("type ")]
     assert len(typed_cmds) == 2, ws.dispatched
-    assert "sunhongming" in typed_cmds[0]
+    assert "linqinghe" in typed_cmds[0]
     assert "测试一下" in typed_cmds[1]
 
 
@@ -497,7 +497,7 @@ def test_slow_brain_refuses_auto_insert_into_recipient_subject_or_button(monkeyp
             max_tokens=2400,
             reasoning_effort=None,
         ):
-            yield "孙宏明你好，这是关于项目进度的详细邮件正文内容，涵盖架构调整与里程碑计划。" * 4
+            yield "林清河你好，这是关于项目进度的详细邮件正文内容，涵盖架构调整与里程碑计划。" * 4
 
     class _RecordingWS:
         def __init__(self) -> None:
@@ -701,17 +701,22 @@ def test_prompt_shortcuts_progress_exemption_and_agent_trace_receipts():
     s = Session(Config(stt="none"), _StubWS())
     s.platform = "macos"
     agent = QwenDirectLiveAgent(s, adapter=QwenRealtimeAdapter("offline"), db_path=":memory:")
-    p_mac = agent._effective_base_prompt(user_hint="给孙宏明发邮件")
+    p_mac = agent._effective_base_prompt(user_hint="给林清河发邮件")
     assert "tab" in p_mac and "shift+tab" in p_mac and "cmd+n" in p_mac
     assert "收件人/地址栏" in p_mac
 
     s.platform = "windows"
-    p_win = agent._effective_base_prompt(user_hint="给孙宏明发邮件")
+    p_win = agent._effective_base_prompt(user_hint="给林清河发邮件")
     assert "tab" in p_win and "shift+tab" in p_win and "ctrl+n" in p_win
 
     # System-initiated replans never inflate consecutive_obs
     prog = TaskProgress()
-    for rcpt in ("type->focus_in_recipient_field", "done->no_change_done_retry"):
+    for rcpt in (
+        "type->focus_in_recipient_field",
+        "done->no_change_done_retry",
+        "click->own_floating_window",
+        "draw_box->overlay_draw_in_canvas_task",
+    ):
         v = prog.evaluate_step(verbs=["type"], receipts=[rcpt], is_pure_observe=True)
         assert prog.consecutive_obs == 0 and v.stall_delta == 0.0 and not v.should_halt
 
@@ -721,6 +726,8 @@ def test_prompt_shortcuts_progress_exemption_and_agent_trace_receipts():
         "no_change_done_retry",
         "pre_click_not_executed",
         "roi_coord_frame_mismatch",
+        "own_floating_window",
+        "overlay_draw_in_canvas_task",
     ):
         line = format_agent_trace(
             agent="stardive",
@@ -735,3 +742,377 @@ def test_prompt_shortcuts_progress_exemption_and_agent_trace_receipts():
         )
         assert f"rcpt={rcpt}" in line
         assert sanitize_agent_trace_line(line) == line
+
+
+# ---------------------------------------------------------------------------
+# 7. Canvas drawing vs screen overlay annotation guard ("在无边记里面画喜羊羊")
+# ---------------------------------------------------------------------------
+
+
+def test_canvas_draw_prompt_and_overlay_draw_guard_redirects_to_drag():
+    class _CanvasWS:
+        def __init__(self, holder: list[Session | None]) -> None:
+            self.holder = holder
+            self.ink_events: list[dict] = []
+            self.cmds: list[str] = []
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            s = self.holder[0]
+            assert s is not None
+            loop = asyncio.get_running_loop()
+            mtype = msg.get("type")
+            if mtype == "ink.draw":
+                self.ink_events.append(msg["data"])
+            elif mtype == "computer.commands":
+                for item in msg["data"]["cmds"]:
+                    self.cmds.append(item["line"])
+                    ack = {
+                        "type": "computer.command.results",
+                        "data": {
+                            "results": [
+                                {
+                                    "cmd_id": item["cmd_id"],
+                                    "ok": True,
+                                    "via": "hid-events",
+                                    "observed": {"via": "hid-events", "posted": "3"},
+                                }
+                            ]
+                        },
+                    }
+                    loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(json.dumps(a))))
+
+    async def run(goal: str, replies: list[str]):
+        holder: list[Session | None] = [None]
+        ws = _CanvasWS(holder)
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        s.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        adapter = _ScriptedRealtimeAdapter(replies)
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s.live = agent
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((240, 240, 240)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await agent._run_utterance(None, goal, text_input=True)
+        prompt_used = agent.context.system_prompt
+        await agent.close()
+        return ws, adapter, prompt_used
+
+    # Case A: "在无边际里面画喜羊羊" mounts multi-point drag prompt and blocks accidental `draw_circle` overlay!
+    ws_art, ad_art, prompt_art = asyncio.run(
+        run(
+            "在无边际里面画喜羊羊",
+            [
+                "draw_circle 500 500 120 羊头\n",  # MUST BE INTERCEPTED before ink.draw!
+                "drag 420 420 460 390 520 390 560 420 560 490 520 520 460 520 420 490\n",
+                "done 已在画布中画出轮廓\n",
+            ],
+        )
+    )
+    assert "6-24个轮廓点" in prompt_art and "严禁用 draw_box/draw_circle/draw_arrow" in prompt_art
+    assert ws_art.ink_events == [], f"Overlay ink must NOT fire on intercepted canvas draw: {ws_art.ink_events}"
+    assert any("防误用拦截" in t for t in ad_art.texts)
+    assert any(c.startswith("drag ") for c in ws_art.cmds), ws_art.cmds
+
+    # Case B: Explicit screen highlight request ("帮我圈出发送按钮") STILL allows `draw_circle` freely!
+    ws_ann, _ad_ann, _ = asyncio.run(
+        run(
+            "帮我圈出发送按钮给我看",
+            [
+                "draw_circle 800 880 40 发送\n",
+                "done 已圈出\n",
+            ],
+        )
+    )
+    assert len(ws_ann.ink_events) == 1
+
+
+# ---------------------------------------------------------------------------
+# 8. Own-floating-window recovery & repeated stale_target escape
+# ---------------------------------------------------------------------------
+
+
+def test_own_floating_window_recovers_instead_of_hard_failing():
+    class _FloatingHitWS:
+        def __init__(self, holder: list[Session | None]) -> None:
+            self.holder = holder
+            self.cmds: list[str] = []
+            self.replies: list[str] = []
+            self._hits = 0
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            s = self.holder[0]
+            assert s is not None
+            loop = asyncio.get_running_loop()
+            mtype = msg.get("type")
+            if mtype in ("live.transcript", "say"):
+                txt = msg["data"].get("text", "")
+                if txt:
+                    self.replies.append(txt)
+            elif mtype == "frame.request":
+                req = dict(msg.get("data") or {})
+                reg = req.get("region")
+                size = (992, 640) if reg else (1376, 896)
+                nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                ts = s.clock.now() + 0.01
+                meta: dict = {
+                    "seq": nseq,
+                    "width": size[0],
+                    "height": size[1],
+                    "display": 1,
+                    "scale": 2,
+                    "captured": ts,
+                }
+                if reg:
+                    meta["crop_region"] = [float(v) for v in reg]
+                loop.call_soon(s.media, HEADER.pack(1, ts, nseq) + _solid_frame((60, 70, 80), size=size))
+                loop.call_soon(
+                    lambda m=meta, t=ts: asyncio.create_task(
+                        s.receive(
+                            json.dumps(
+                                {"type": "media.frame.meta", "id": f"m_{m['seq']}", "session": s.id, "ts": t, "data": m}
+                            )
+                        )
+                    )
+                )
+            elif mtype == "computer.commands":
+                for item in msg["data"]["cmds"]:
+                    line = item["line"]
+                    self.cmds.append(line)
+                    if line.startswith("click ") and self._hits == 0:
+                        self._hits += 1
+                        ack = {
+                            "type": "computer.command.results",
+                            "data": {
+                                "results": [
+                                    {
+                                        "cmd_id": item["cmd_id"],
+                                        "ok": False,
+                                        "error": "off_target_window",
+                                        "via": "none",
+                                        "observed": {"via": "none", "posted": "0", "reason": "own_floating_window"},
+                                    }
+                                ]
+                            },
+                        }
+                    else:
+                        ack = {
+                            "type": "computer.command.results",
+                            "data": {
+                                "results": [
+                                    {
+                                        "cmd_id": item["cmd_id"],
+                                        "ok": True,
+                                        "via": "hid-events",
+                                        "observed": {"via": "hid-events", "posted": "1"},
+                                    }
+                                ]
+                            },
+                        }
+                    loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(json.dumps(a))))
+
+    async def run():
+        holder: list[Session | None] = [None]
+        ws = _FloatingHitWS(holder)
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        s.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        adapter = _ScriptedRealtimeAdapter(
+            [
+                "click 500 40\n",  # step 0 (cruise) -> pre_click_roi
+                "click 500 120\n",  # step 1 (roi=1) -> hits StarDive floating bar -> recoverable observe!
+                "key tab\n",  # step 2 (full-screen inspect) -> uses safe keyboard shortcut instead!
+                "done 已切换画笔\n",
+                "done 已切换画笔\n",
+            ]
+        )
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s.live = agent
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((45, 55, 65)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await agent._run_utterance(None, "打开画笔工具", text_input=True)
+        await agent.close()
+        return ws, adapter
+
+    ws, adapter = asyncio.run(run())
+    assert any("自身悬浮窗/状态条遮挡" in t for t in adapter.texts)
+    assert adapter.crop_regions[2] is None, f"expected full-screen inspect after floating hit: {adapter.crop_regions}"
+    assert any("已切换画笔" in r for r in ws.replies), ws.replies
+    assert not any("不在当前共享或前台范围内" in r for r in ws.replies), ws.replies
+
+
+def test_repeated_stale_target_clicks_exit_roi_and_escalate_escape_hint():
+    class _AnimatedStaleWS:
+        def __init__(self, holder: list[Session | None]) -> None:
+            self.holder = holder
+            self._stale_count = 0
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            s = self.holder[0]
+            assert s is not None
+            loop = asyncio.get_running_loop()
+            mtype = msg.get("type")
+            if mtype == "frame.request":
+                req = dict(msg.get("data") or {})
+                reg = req.get("region")
+                size = (992, 640) if reg else (1376, 896)
+                nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                ts = s.clock.now() + 0.01
+                meta: dict = {
+                    "seq": nseq,
+                    "width": size[0],
+                    "height": size[1],
+                    "display": 1,
+                    "scale": 2,
+                    "captured": ts,
+                }
+                if reg:
+                    meta["crop_region"] = [float(v) for v in reg]
+                loop.call_soon(s.media, HEADER.pack(1, ts, nseq) + _solid_frame((70, 80, 90), size=size))
+                loop.call_soon(
+                    lambda m=meta, t=ts: asyncio.create_task(
+                        s.receive(
+                            json.dumps(
+                                {"type": "media.frame.meta", "id": f"m_{m['seq']}", "session": s.id, "ts": t, "data": m}
+                            )
+                        )
+                    )
+                )
+            elif mtype == "computer.commands":
+                for item in msg["data"]["cmds"]:
+                    line = item["line"]
+                    if line.startswith("click ") and self._stale_count < 2:
+                        self._stale_count += 1
+                        ack = {
+                            "type": "computer.command.results",
+                            "data": {
+                                "results": [
+                                    {
+                                        "cmd_id": item["cmd_id"],
+                                        "ok": False,
+                                        "error": "stale_target",
+                                        "via": "none",
+                                        "observed": {"via": "none", "posted": "0"},
+                                    }
+                                ]
+                            },
+                        }
+                        loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(json.dumps(a))))
+                        nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                        ts = s.clock.now() + 0.02
+                        meta = {
+                            "seq": nseq,
+                            "width": 1024,
+                            "height": 640,
+                            "display": 1,
+                            "scale": 2,
+                            "captured": ts,
+                        }
+                        loop.call_soon(
+                            s.media, HEADER.pack(1, ts, nseq) + _solid_frame((75 + self._stale_count * 3, 80, 90))
+                        )
+                        loop.call_soon(
+                            lambda m=meta, t=ts: asyncio.create_task(
+                                s.receive(
+                                    json.dumps(
+                                        {
+                                            "type": "media.frame.meta",
+                                            "id": f"m_{m['seq']}",
+                                            "session": s.id,
+                                            "ts": t,
+                                            "data": m,
+                                        }
+                                    )
+                                )
+                            )
+                        )
+                    else:
+                        ack = {
+                            "type": "computer.command.results",
+                            "data": {
+                                "results": [
+                                    {
+                                        "cmd_id": item["cmd_id"],
+                                        "ok": True,
+                                        "via": "hid-events",
+                                        "observed": {"via": "hid-events", "posted": "1"},
+                                    }
+                                ]
+                            },
+                        }
+                        loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(json.dumps(a))))
+
+    async def run():
+        holder: list[Session | None] = [None]
+        ws = _AnimatedStaleWS(holder)
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        s.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        adapter = _ScriptedRealtimeAdapter(
+            [
+                "click 400 400\n",  # step 0 (cruise) -> pre_click_roi
+                "click 500 500\n",  # step 1 (roi=1) -> stale_target #1 (stays in ROI)
+                "click 500 500\n",  # step 2 (roi=1) -> stale_target #2 -> MUST exit ROI + escalate hint!
+                "key tab\n",  # step 3 (full-screen inspect) -> uses keyboard shortcut instead!
+                "done 已切到静止控件\n",
+            ]
+        )
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s.live = agent
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((70, 80, 90)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await agent._run_utterance(None, "暂停播放视频", text_input=True)
+        await agent.close()
+        return adapter
+
+    adapter = asyncio.run(run())
+    assert any("已被安全闸连续拦截" in t and "wait 1500" in t for t in adapter.texts)
+    assert adapter.crop_regions[3] is None, (
+        f"expected full-screen inspect after 2nd stale_target: {adapter.crop_regions}"
+    )

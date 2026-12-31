@@ -371,6 +371,8 @@ _STICKY_ROI_HARD_EXIT_RCPTS = (
     "->target_not_frontmost",
     "->focus_in_recipient_field",
     "->no_change_done_retry",
+    "->own_floating_window",
+    "->overlay_draw_in_canvas_task",
 )
 
 
@@ -570,6 +572,8 @@ def _failure_reply_message(rcpt: str, *, platform: str | None = None) -> str:
         return "后台模式不允许聚焦会抢占前台的元素，未执行操作。请改用前台模式重试。"
     if base == "user_modifier_held":
         return "检测到物理修饰键（如 Shift / Ctrl / Alt / Win / Cmd）处于按住状态，为防误触组合键未执行操作。请松开按键后重试。"
+    if base == "own_floating_window":
+        return "点击位置被 StarDive 自身悬浮窗遮挡，未执行操作。请拖动悬浮窗或移开目标窗口后重试。"
     if base in ("off_target_window", "off_target_app", "no_target_app"):
         return "目标窗口不在当前共享或前台范围内，未执行操作，已停止。"
     if base in ("focus_unverified", "type_target_mismatch"):
@@ -1973,8 +1977,19 @@ class QwenDirectLiveAgent:
         re.I,
     )
     _CANVAS_DRAW_HINT_RE = re.compile(
-        r"(?:画[一画个条幅张]|涂鸦|素描|白板|画布|曲线|自由图形|多选|框选|连选|扫选|卡牌|滑块|按住|"
-        r"\b(?:draw|sketch|paint|canvas|whiteboard|curve|freehand|multi[- ]?select|lasso|drag|slider)\b)",
+        r"(?:画(?!面|质|风|册|报|素|像|幅比例)|涂鸦|素描|简笔画|手绘|绘[制图画]|白板|画布|无边记|无边际|"
+        r"曲线|自由图形|多选|框选|连选|扫选|卡牌|滑块|按住|"
+        r"\b(?:draw|sketch|paint|doodle|freeform|canvas|whiteboard|curve|freehand|multi[- ]?select|lasso|drag|slider)\b)",
+        re.I,
+    )
+    _CANVAS_ART_INTENT_RE = re.compile(
+        r"(?:画(?!面|质|风|册|报|素|像|幅比例)|涂鸦|素描|简笔画|手绘|绘[制图画]|白板|画布|无边记|无边际|"
+        r"\b(?:draw|sketch|paint|doodle|freeform|canvas|whiteboard)\b)",
+        re.I,
+    )
+    _OVERLAY_ANNOTATE_INTENT_RE = re.compile(
+        r"(?:圈出|圈一下|标出|标一下|高亮|红框|箭头指|指给我看|在屏幕上标|标注出来|圈给我看|"
+        r"\b(?:highlight|annotate|point\s+out|circle\s+the\s+(?:button|icon|control|link))\b)",
         re.I,
     )
     _BROWSE_STRATEGY_HINT_RE = re.compile(
@@ -2012,6 +2027,13 @@ class QwenDirectLiveAgent:
 
     def _needs_canvas_draw_prompt(self, user_hint: str) -> bool:
         return bool(user_hint and self._CANVAS_DRAW_HINT_RE.search(user_hint))
+
+    def _is_canvas_drawing_goal(self, goal_text: str) -> bool:
+        if not goal_text:
+            return False
+        if self._OVERLAY_ANNOTATE_INTENT_RE.search(goal_text):
+            return False
+        return bool(self._CANVAS_ART_INTENT_RE.search(goal_text))
 
     def _needs_browse_strategy_prompt(self, user_hint: str) -> bool:
         return bool(user_hint and self._BROWSE_STRATEGY_HINT_RE.search(user_hint))
@@ -2093,7 +2115,9 @@ class QwenDirectLiveAgent:
         next_rule += 4
         if self._needs_canvas_draw_prompt(user_hint):
             prompt += (
-                f"{next_rule}. 画布/白板绘图用多点 drag X1 Y1 X2 Y2 X3 Y3 ...（6-24个轮廓点）一笔落画；"
+                f"{next_rule}. 画布/白板绘图（如无边记/画图/白板里画人物、动物、图形）："
+                "必须先选中应用工具栏的画笔/铅笔/马克笔工具，再用多点 drag X1 Y1 X2 Y2 X3 Y3 ...（6-24个轮廓点）分笔落画；"
+                "严禁用 draw_box/draw_circle/draw_arrow 透明屏幕标注冒充画布画画！"
                 "连续多选相邻条目用水平 drag 扫选；修饰键多选用 hold_key + 点击/拖拽 + release_key 并及时松开。\n"
             )
             next_rule += 1
@@ -4838,6 +4862,9 @@ class QwenDirectLiveAgent:
         no_change_done_retries = 0
         prev_step_was_roi_no_change_click = False
         recipient_type_guard_retries = 0
+        overlay_draw_canvas_guard_retries = 0
+        own_floating_window_retries = 0
+        consecutive_stale_click_vetoes = 0
         turn_recipient_typed = False
         turn_recipient_selected = False
         ui_error_retries = 0
@@ -4854,7 +4881,16 @@ class QwenDirectLiveAgent:
         pending_pcm: bytes | None = audio_pcm
         pending_prestreamed = prestreamed_audio
         pending_text = user_note
-        prompt_hint = user_note or local_transcript or ""
+        prompt_hint = (
+            user_note
+            or local_transcript
+            or (
+                (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                if native_vad_turn is not None
+                else ""
+            )
+            or ""
+        )
         base_prompt = self._effective_base_prompt(user_hint=prompt_hint)
         if base_prompt != self.context.system_prompt:
             self.context.system_prompt = base_prompt
@@ -6248,6 +6284,8 @@ class QwenDirectLiveAgent:
                     nonlocal sensitive_intent, pending_confirm_for_turn
                     nonlocal roi_origin_global_point, roi_echo_retries, pre_click_done_retries, ui_error_retries
                     nonlocal no_change_done_retries, recipient_type_guard_retries
+                    nonlocal overlay_draw_canvas_guard_retries, own_floating_window_retries
+                    nonlocal consecutive_stale_click_vetoes
                     nonlocal turn_recipient_typed, turn_recipient_selected
                     nonlocal needs_hires_done_verify, done_hires_verify_used, last_mutating_point, last_roi_region
                     for ev in events:
@@ -6578,6 +6616,36 @@ class QwenDirectLiveAgent:
                                 )
                                 rcpt, control = "pre_click_not_executed", "observe"
                             elif (
+                                cmd.verb in ("draw_box", "draw_circle", "draw_arrow", "draw_line", "draw_ink")
+                                and overlay_draw_canvas_guard_retries < 1
+                                and not readonly_intent
+                                and self.s.mode == "drive"
+                                and not self.bypass_gate
+                                and step_has_verify_budget
+                                and self._is_canvas_drawing_goal(
+                                    voice_goal
+                                    or user_note
+                                    or local_transcript
+                                    or (
+                                        (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                                        if native_vad_turn is not None
+                                        else ""
+                                    )
+                                    or self.context.active_primary_goal_text
+                                    or ""
+                                )
+                            ):
+                                overlay_draw_canvas_guard_retries += 1
+                                roi_origin_global_point = None
+                                roi_echo_retries = 0
+                                viewport_stack.clear()
+                                input_hint = (
+                                    f"[防误用拦截：{cmd.verb} 只是透明屏幕指示浮层，不会在应用画布里留下任何笔迹！"
+                                    "请先确认应用画布已选中画笔/铅笔/马克笔工具，再使用多点 drag X1 Y1 X2 Y2 X3 Y3 ... "
+                                    "（6-24个轮廓点）分笔在画布空白区真正画出目标轮廓与细节。]"
+                                )
+                                rcpt, control = "overlay_draw_in_canvas_task", "observe"
+                            elif (
                                 cmd.verb == "type"
                                 and recipient_type_guard_retries < 1
                                 and not readonly_intent
@@ -6721,6 +6789,20 @@ class QwenDirectLiveAgent:
                                     barrier=barrier,
                                     dispatch_clock=step_dispatch_clock,
                                 )
+                        if rcpt == "own_floating_window" and control == "failed" and own_floating_window_retries < 2:
+                            own_floating_window_retries += 1
+                            roi_origin_global_point = None
+                            roi_echo_retries = 0
+                            viewport_stack.clear()
+                            if "frame.inspect" in self.s.capabilities:
+                                next_tier = "inspect"
+                                next_inspect_src = "other"
+                                next_inspect_roi = None
+                            input_hint = (
+                                "[提醒：刚才点击位置被 StarDive 自身悬浮窗/状态条遮挡，为防误触已拦截未点击！"
+                                "切勿再点同一被遮挡坐标：请改用快捷键、通过顶部菜单栏操作，或先将目标窗口移离悬浮区后再点击。]"
+                            )
+                            control = "observe"
                         if (
                             cmd.verb == "ui"
                             and control == "failed"
@@ -6800,12 +6882,28 @@ class QwenDirectLiveAgent:
                                 "先前打开的目标应用当前已不在前台，未发送操作。"
                                 "如需继续操作该应用请先输出 open 重新切回前台，或核对当前前台窗口。"
                             )
-                        elif control == "observe" and cmd.verb == "click":
+                        elif control == "observe" and cmd.verb in ("click", "double_click", "right_click"):
                             if rcpt in ("stale_target", "stale_context") or rcpt.startswith("skipped_roi_mutated"):
-                                input_hint = (
-                                    "目标区域在页面加载或渲染期间发生变化，未发送点击；"
-                                    "请根据最新画面重新确认目标坐标后再操作。"
-                                )
+                                consecutive_stale_click_vetoes += 1
+                                if consecutive_stale_click_vetoes >= 2:
+                                    roi_origin_global_point = None
+                                    roi_echo_retries = 0
+                                    viewport_stack.clear()
+                                    if "frame.inspect" in self.s.capabilities:
+                                        next_tier = "inspect"
+                                        next_inspect_src = "other"
+                                        next_inspect_roi = None
+                                    input_hint = (
+                                        "[提醒：该目标区域连续多次在点击前发生画面变动（可能处于动画/视频播放/加载中或缺少可识别控件），"
+                                        "已被安全闸连续拦截！切勿继续盲目重复点击同一位置：若页面仍在加载请先 wait 1500 等待稳定；"
+                                        "优先改用键盘/快捷键操作（如 key tab / key enter / key space / 快捷键），或点击旁边静止控件；"
+                                        "若无法绕开请用 ask/done 如实说明卡点。]"
+                                    )
+                                else:
+                                    input_hint = (
+                                        "目标区域在页面加载或渲染期间发生变化，未发送点击；"
+                                        "请根据最新画面重新确认目标坐标后再操作。"
+                                    )
                         elif control == "observe" and cmd.verb == "open":
                             if rcpt == "open_needs_location":
                                 input_hint = (
@@ -6835,6 +6933,15 @@ class QwenDirectLiveAgent:
                             recalled_frame = await self.context.recall(sid)
                             rcpt = f"recalled({sid})" if recalled_frame else f"history_unavailable({sid})"
                         executed.append(f"{cmd.verb}->{rcpt}")
+                        if rcpt in (
+                            "ok",
+                            "dispatched_check_new_frame",
+                            "dispatched_no_visual_change",
+                            "field_value_verified",
+                            "clipboard_copied",
+                            "waited",
+                        ):
+                            consecutive_stale_click_vetoes = 0
                         if rcpt in (
                             "ok",
                             "dispatched_check_new_frame",
@@ -9024,12 +9131,21 @@ class QwenDirectLiveAgent:
                     mean_diff_threshold=self.roi_threshold,
                 )
                 target = self._roi_reobserved_target
+                reobserve_tol_px = 32.0
+                disp_info = (getattr(self.s, "displays", None) or {}).get(raw_frame.display)
+                if isinstance(disp_info, dict) and disp_info.get("width_pt"):
+                    try:
+                        eff_scale = raw_frame.width / max(1.0, float(disp_info["width_pt"]))
+                        if eff_scale > 1.25:
+                            reobserve_tol_px = min(64.0, 32.0 * eff_scale)
+                    except (TypeError, ValueError):
+                        pass
                 if not roi.mutated:
                     self._roi_reobserved_target = None
                 elif (
                     target is None
-                    or abs(x - target[0]) * raw_frame.width / 1000 > 32
-                    or abs(y - target[1]) * raw_frame.height / 1000 > 32
+                    or abs(x - target[0]) * raw_frame.width / 1000 > reobserve_tol_px
+                    or abs(y - target[1]) * raw_frame.height / 1000 > reobserve_tol_px
                 ):
                     self._roi_reobserved_target = (x, y)
                     self.stats["roi_blocks"] += 1
@@ -9161,6 +9277,13 @@ class QwenDirectLiveAgent:
                     if not step.sent and parsed.verb != "open" and self._opened and not self._target_valid():
                         self._replay_lock.clear_unconfirmed()
                         return "target_not_frontmost", "observe"
+                    if (
+                        (not step.sent or step.not_executed)
+                        and step.error == "off_target_window"
+                        and step.refusal_reason == "own_floating_window"
+                    ):
+                        self._replay_lock.clear_unconfirmed()
+                        return "own_floating_window", "failed"
                     if (not step.sent or step.not_executed) and step.error in ("stale_target", "stale_context"):
                         if raw_frame.meta.get("discarded"):
                             return "frame_held", "cancelled"

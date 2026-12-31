@@ -128,6 +128,8 @@ RECEIPTS = frozenset(
         "no_change_done_retry",
         "pre_click_not_executed",
         "roi_coord_frame_mismatch",
+        "own_floating_window",
+        "overlay_draw_in_canvas_task",
         "skipped_roi_mutated",
         "skipped_stale_context",
         "stale_target",
