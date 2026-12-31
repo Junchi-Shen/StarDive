@@ -106,6 +106,43 @@ def test_leak_patterns(gate):
     assert not gate.EMAIL.search("cargo-deny" + "@" + "0.22.1")  # a version, not an address
 
 
+@pytest.mark.parametrize(
+    "page",
+    [
+        "website/index.html",
+        "website/download/index.html",
+        "website/opensource/index.html",
+        "website/product/index.html",
+    ],
+)
+def test_public_contact_is_limited_to_one_exact_footer_line(gate, tmp_path, monkeypatch, page):
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    address = "contact" + "@" + "starixs.com"
+    line = f'          <div class="footer-contact">{address}</div>'
+    footer = f'  <footer class="site-footer">\n{line}\n  </footer>\n'
+    assert not gate.EMAIL_OK.search(address)
+
+    def scan(text, path=page):
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text, encoding="utf-8")
+        monkeypatch.setattr(gate, "tracked_text_files", lambda: [file])
+        return [problem.split(": ")[1] for problem in gate.leaks()]
+
+    assert scan(footer) == []
+    assert scan(footer, "website/other/index.html") == ["email"]
+    assert scan(footer, "other/" + page) == ["email"]
+    assert scan(line) == ["email"]
+    assert scan(footer + line) == ["email"]
+    assert scan(footer.replace(line, line + "\n" + line)) == ["email"]
+    assert scan(footer.replace("contact@", "staff@")) == ["email"]
+    assert scan(footer.replace("starixs.com", "mail.test")) == ["email"]
+    assert scan(footer.replace(line, line.strip())) == ["email"]
+    assert scan(footer.replace(line, line + " extra")) == ["email"]
+    assert scan(footer.replace(line, line + " " + address)) == ["email", "email"]
+    assert scan(footer + "/" + "Users/" + "someone/project") == ["machine path"]
+
+
 def test_iter_emails_matches_finditer_and_stays_linear(gate):
     import random
     import time
