@@ -12,6 +12,8 @@ from freefall.server.session import HEADER, Session
 from test_protocol_spec import client_says, errors, jpeg
 from test_routine_steps import BUTTON, FIELD, SEND, search, table
 
+_DEFAULT_REPLY = object()
+
 
 class App:
     def __init__(self, tmp_path):
@@ -19,7 +21,7 @@ class App:
         self.sent = []
         self.commands = []
         self.approve = True
-        self.reply = {"ok": True}
+        self.reply = _DEFAULT_REPLY
         self.after = None
         self.auto_frame = False
         self.blocked = asyncio.Event()
@@ -58,7 +60,14 @@ class App:
             if self.reply is None:
                 self.blocked.set()
                 return
-            reply, self.reply = self.reply, {"ok": True}
+            reply, self.reply = self.reply, _DEFAULT_REPLY
+            if reply is _DEFAULT_REPLY:
+                # Explicit replies pass through unchanged, including malformed test inputs.
+                verb = cmd["line"].partition(" ")[0]
+                via = "pid-events" if cmd.get("mode", self.session.mode) == "background" else "hid-events"
+                if verb in {"wait", "inspect", "say", "done", "note", "task", "point"}:
+                    via = "noop"
+                reply = {"ok": True, "observed": {"via": via}}
             await self.receive("computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], at=0.5, **reply)])
         elif event["type"] == "confirm.request":
             if self.approve is None:
