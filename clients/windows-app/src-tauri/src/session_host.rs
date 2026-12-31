@@ -750,7 +750,6 @@ struct SessionKey {
     scope_tag: String,
     confirm_risky: bool,
     pointer_tolerance: String,
-    pointer_visual: bool,
     drawing_on: bool,
     draw_visible: bool,
     seed_direct: bool,
@@ -764,7 +763,6 @@ fn build_session_key(
     scope_tag: &str,
     confirm_risky: bool,
     pointer_tolerance: &str,
-    pointer_visual: bool,
     drawing_on: bool,
     draw_visible: bool,
     seed_direct: bool,
@@ -776,7 +774,6 @@ fn build_session_key(
         scope_tag: scope_tag.to_owned(),
         confirm_risky,
         pointer_tolerance: pointer_tolerance.to_owned(),
-        pointer_visual,
         drawing_on,
         draw_visible,
         seed_direct,
@@ -786,6 +783,16 @@ fn build_session_key(
 /// macOS `configureLiveCapabilities`: `seedDirect = !usesRaixis || hostedStarDive`.
 fn seed_direct_for(provider: &str, qwen_realtime: bool) -> bool {
     provider != "raixis" || qwen_realtime
+}
+
+/// Windows retires its animated action-execution pointer VFX overlay (Direct2D glass cursor,
+/// icy wake ribbon, and click-arrival ripple). macOS does not render animated action-execution
+/// cursor/wake/ripple VFX (its `showBuddy` toggle only controls static `LandingPointer` target
+/// previews on non-direct safety checks and `point` annotations), whereas Windows has no
+/// `LandingPointer` preview and already gates screen annotations separately via `#drawingOn`.
+/// Legacy `"pointer": true` / `"pointer_visual": true` payloads from upgraded profiles are ignored.
+fn pointer_visual_for_request(_req: &Value) -> bool {
+    false
 }
 
 fn prepare_reused_client<T: freefall_client_core::transport::Transport>(
@@ -3561,7 +3568,7 @@ fn ensure_connected_session_coded<'a>(
     let mode = Mode::parse(mode_str).ok_or_else(|| ("task", "请检查操作模式。".to_string()))?;
     let confirm_risky = confirmation::enabled(req);
     let tolerance_str = req["tolerance"].as_str().unwrap_or("standard").to_string();
-    let pointer_visual = req["pointer"].as_bool().unwrap_or(true);
+    let pointer_visual = pointer_visual_for_request(req);
 
     let scope = resolve_scope(req).map_err(|e| ("needs_target", e))?;
     run.check().map_err(|e| ("stopped", e))?;
@@ -3628,7 +3635,6 @@ fn ensure_connected_session_coded<'a>(
         &scope.scope_tag,
         confirm_risky,
         &tolerance_str,
-        pointer_visual,
         drawing_on,
         draw_visible,
         seed_direct,
@@ -8885,6 +8891,163 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
     }
 
     #[test]
+    fn pointer_visual_is_retired_even_for_legacy_true_requests() {
+        use freefall_client_core::backend::Overlay;
+        use freefall_client_core::fakes;
+        use freefall_client_core::protocol::InkDraw;
+        use freefall_client_core::transport::{Incoming, Transport, mem_pair};
+
+        assert!(!pointer_visual_for_request(&json!({})));
+        assert!(!pointer_visual_for_request(&json!({"pointer": false})));
+        assert!(!pointer_visual_for_request(&json!({"pointer": true})));
+        assert!(!pointer_visual_for_request(&json!({"pointer_visual": true})));
+        assert!(!pointer_visual_for_request(&json!({
+            "mode": "drive",
+            "scope": "screen",
+            "target": "pointer",
+            "pointer": true,
+            "pointer_visual": true,
+        })));
+
+        // End-to-end Client + counting Overlay proof: even with legacy `"pointer": true` /
+        // `"pointer_visual": true` payloads, executing a `click` command never triggers pointer
+        // VFX (`begin_pointer == 0`, `finish_pointer == 0`) while `ink.draw` annotations still
+        // render (`draw == 1`).
+        struct CountingOverlay {
+            begin_pointer: Arc<AtomicU32>,
+            finish_pointer: Arc<AtomicU32>,
+            draw: Arc<AtomicU32>,
+        }
+        impl Overlay for CountingOverlay {
+            fn supports_draw(&self) -> bool {
+                true
+            }
+            fn supports_norm1000(&self) -> bool {
+                true
+            }
+            fn draw(&mut self, _ink: &InkDraw, _region: [f64; 4], _frame: Option<[u32; 2]>) {
+                self.draw.fetch_add(1, Ordering::Relaxed);
+            }
+            fn begin_pointer(
+                &mut self,
+                _serial: u64,
+                _region: [f64; 4],
+                _frame: [u32; 2],
+                _x: f64,
+                _y: f64,
+                _verb: &str,
+                _live: bool,
+            ) {
+                self.begin_pointer.fetch_add(1, Ordering::Relaxed);
+            }
+            fn finish_pointer(&mut self, _serial: u64, _ok: bool, _verb: &str) {
+                self.finish_pointer.fetch_add(1, Ordering::Relaxed);
+            }
+            fn clear(&mut self) {}
+        }
+
+        let begin_pointer = Arc::new(AtomicU32::new(0));
+        let finish_pointer = Arc::new(AtomicU32::new(0));
+        let draw = Arc::new(AtomicU32::new(0));
+
+        let (mut backends, handles) = fakes::backends();
+        backends.overlay = Some(Box::new(CountingOverlay {
+            begin_pointer: Arc::clone(&begin_pointer),
+            finish_pointer: Arc::clone(&finish_pointer),
+            draw: Arc::clone(&draw),
+        }));
+        let (client_end, mut peer) = mem_pair();
+        let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
+        cfg.mode = Mode::Drive;
+        cfg.pointer_visual = pointer_visual_for_request(&json!({
+            "pointer": true,
+            "pointer_visual": true,
+        }));
+        assert!(!cfg.pointer_visual);
+
+        let mut client = Client::new(cfg, client_end, backends);
+        let handshake = thread::spawn(move || {
+            let Some(Incoming::Text(create_raw)) = peer.recv(Duration::from_secs(1)).unwrap() else {
+                panic!("expected session.create");
+            };
+            let create: Value = serde_json::from_str(&create_raw).unwrap();
+            assert_eq!(create["type"], "session.create");
+            peer.send_text(
+                json!({
+                    "type": "session.created",
+                    "id": "evt_b",
+                    "session": "s_1",
+                    "ts": 1.0,
+                    "data": {"session": "s_1", "brain": "freefall/0.2"},
+                })
+                .to_string(),
+            )
+            .unwrap();
+            peer
+        });
+        client.start(Duration::from_secs(1)).unwrap();
+        let mut peer = handshake.join().unwrap();
+
+        assert!(client.capture_once().unwrap());
+        let Some(Incoming::Binary(_)) = peer.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected binary frame");
+        };
+        let Some(Incoming::Text(meta_raw)) = peer.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected media.frame.meta");
+        };
+        let meta: Value = serde_json::from_str(&meta_raw).unwrap();
+        assert_eq!(meta["type"], "media.frame.meta");
+
+        peer.send_text(
+            json!({
+                "type": "computer.commands",
+                "id": "evt_cmd",
+                "session": "s_1",
+                "ts": 2.0,
+                "data": {
+                    "cmds": [{
+                        "cmd_id": "click_1",
+                        "line": "click 100 100",
+                        "frame_seq": 1,
+                        "mode": "drive",
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        client.pump(Duration::from_millis(200)).unwrap();
+        let Some(Incoming::Text(res_raw)) = peer.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected computer.command.results");
+        };
+        let res: Value = serde_json::from_str(&res_raw).unwrap();
+        assert_eq!(res["type"], "computer.command.results");
+        assert_eq!(res["data"]["results"][0]["ok"], json!(true));
+        assert!(!handles.posted.borrow().is_empty());
+
+        peer.send_text(
+            json!({
+                "type": "ink.draw",
+                "id": "evt_ink",
+                "session": "s_1",
+                "ts": 3.0,
+                "data": {
+                    "shape": "rect",
+                    "params": {"x": 100, "y": 100, "w": 200, "h": 100},
+                    "coord_space": "norm_1000",
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        client.pump(Duration::from_millis(200)).unwrap();
+
+        assert_eq!(begin_pointer.load(Ordering::Relaxed), 0);
+        assert_eq!(finish_pointer.load(Ordering::Relaxed), 0);
+        assert_eq!(draw.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn session_key_reuses_persistent_ws_across_text_and_live_runs_cleanly() {
         use freefall_client_core::fakes;
         use freefall_client_core::session::VoiceOutput;
@@ -8898,7 +9061,6 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             true,
             "standard",
             true,
-            true,
             false,
             false,
         );
@@ -8909,7 +9071,6 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             "screen:65537,0,0,1920,1080",
             true,
             "standard",
-            true,
             true,
             false,
             false,
