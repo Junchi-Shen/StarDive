@@ -106,7 +106,15 @@ def test_leak_patterns(gate):
     assert not gate.EMAIL.search("cargo-deny" + "@" + "0.22.1")  # a version, not an address
 
 
-@pytest.mark.parametrize("page", ["website/index.html", "website/download/index.html"])
+@pytest.mark.parametrize(
+    "page",
+    [
+        "website/index.html",
+        "website/download/index.html",
+        "website/opensource/index.html",
+        "website/product/index.html",
+    ],
+)
 def test_public_contact_is_limited_to_one_exact_footer_line(gate, tmp_path, monkeypatch, page):
     monkeypatch.setattr(gate, "ROOT", tmp_path)
     address = "contact" + "@" + "starixs.com"

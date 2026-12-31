@@ -1529,9 +1529,9 @@ def test_open_resolution_fixture_and_cap_open_and_prim04_contract_coverage():
 
     # Windows drive-letter paths pass through link_error and instant_link without open_scheme_refused,
     # while true unknown single-letter schemes without slash/backslash remain refused.
-    assert link_error(r"C:\Users\alice\Desktop") is None
+    assert link_error(r"C:\Fixtures\Demo\Desktop") is None
     assert link_error("D:/Projects") is None
-    assert instant_link(r"C:\Users\alice\Desktop") is None
+    assert instant_link(r"C:\Fixtures\Demo\Desktop") is None
     assert (link_error("x:foo") or "").startswith("open_scheme_refused")
 
     fixture = _load_json("open_resolution.json")

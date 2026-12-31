@@ -106,8 +106,13 @@ def tracked_text_files(skip: tuple[str, ...] = SKIP_DIRS) -> list[Path]:
 
 
 def _public_contact_line(rel: Path, lines: list[str]) -> int | None:
-    """Only the existing public contact in each of the two site footers, once per page."""
-    if rel.as_posix() not in ("website/index.html", "website/download/index.html"):
+    """Only the existing public contact in each published site footer, once per page."""
+    if rel.as_posix() not in (
+        "website/index.html",
+        "website/download/index.html",
+        "website/opensource/index.html",
+        "website/product/index.html",
+    ):
         return None
     address = "contact" + "@" + "starixs.com"
     contact = f'          <div class="footer-contact">{address}</div>'
