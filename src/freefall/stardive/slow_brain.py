@@ -30,6 +30,11 @@ from freefall.config import split_spec
 from freefall.providers import ProviderError, get_provider
 from freefall.providers.base import Message
 from freefall.stardive.context import DialogueExchange, is_checkpoint_resume_phrase
+from freefall.stardive.focus_policy import (
+    is_analysis_or_meta_query,
+    is_user_meta_complaint_to_ai,
+    looks_like_ai_meta_reply,
+)
 from freefall.stardive.intent import _NEGATED_OR_HOWTO, _WRITE_INTENT
 from freefall.types import Frame
 
@@ -126,8 +131,17 @@ _WRITABLE_APP_RE = re.compile(
     re.I,
 )
 _EXPLICIT_INSERT_TARGET_RE = re.compile(
-    r"(?:写[进入到]|填[写入到进]|输入到|放到(?:输入框|聊天框|文档)|发给|发送给|"
+    r"(?:写[进入到]|填[写入到进]|输入到|放到(?:输入框|聊天框|文档)|"
     r"\b(?:type\s+into|fill\s+in|insert\s+into|put\s+in\s+the\s+(?:box|chat|doc))\b)",
+    re.I,
+)
+# Requests targeting a named recipient or asking to send inside a messaging app require
+# real desktop navigation & contact verification on Qwen realtime — never hijack into slow-brain.
+_SEND_TO_RECIPIENT_OR_APP_RE = re.compile(
+    r"(?:(?<!帮)(?<!替)(?:给|向)(?!我|自己)[\u4e00-\u9fffA-Za-z0-9_·]{1,12}(?:发(?:送|消息|微信|飞书|钉钉|邮件|一[个条段份封]|个|条|段|份|封|\d)|私信)|"
+    r"在(?:飞书|微信|企业微信|钉钉|邮件|信息|slack|feishu|lark|wechat|wecom|dingtalk|teams|mail).{0,20}(?:发(?:送|一[个条段份封]|个|条|\d)|给)|"
+    r"发给|发送给|发送(?!按钮|键|框|栏|区|失败|错误|记录|日志|设置|状态)|"
+    r"\b(?:send(?:\s+(?:it|this|that|a|an|the))?\s+(?:to|in|on|via)|dm\s+\w+|message\s+\w+)\b)",
     re.I,
 )
 _NAV_ACTION_RE = re.compile(
@@ -150,14 +164,14 @@ def is_slow_brain_qa_intent(text: str | None) -> bool:
         return False
     if _SPATIAL_ANNOTATION_RE.search(cleaned) or _FAST_ONLY_TOOL_RE.search(cleaned):
         return False
-    # Never divert requests that require opening/navigating/clicking/scrolling first.
+    # Never divert requests that require opening/navigating/clicking/scrolling or sending to a named contact.
     remaining, _ = _NEGATED_OR_HOWTO.subn(" ", cleaned)
-    if _NAV_ACTION_RE.search(remaining):
+    if _NAV_ACTION_RE.search(remaining) or _SEND_TO_RECIPIENT_OR_APP_RE.search(remaining):
         return False
     if not (_WORD_COUNT_RE.search(cleaned) or _LONG_FORM_INTENT_RE.search(cleaned)):
         return False
-    # Allow explicit write-into-box / draft-for-person long-form requests (Option 2 auto-insert
-    # without auto-send), while keeping other desktop mutations on Qwen realtime.
+    # Allow explicit write-into-box long-form requests (Option 2 auto-insert without auto-send),
+    # while keeping other desktop mutations on Qwen realtime.
     if _WRITE_INTENT.search(remaining) and not _EXPLICIT_INSERT_TARGET_RE.search(remaining):
         return False
     return True
@@ -168,14 +182,24 @@ def should_auto_insert_slow_reply(
     *,
     frontmost_app: str = "",
     dialogue_history: Sequence[DialogueExchange] = (),
+    reply: str = "",
 ) -> bool:
     """Return True when the generated long-form text should also be inserted into the
     active chat/editor input box (never auto-sending)."""
     cleaned = clean_transcript(query or "")
-    if cleaned and _EXPLICIT_INSERT_TARGET_RE.search(cleaned):
+    if is_user_meta_complaint_to_ai(cleaned):
+        return False
+    if reply and looks_like_ai_meta_reply(reply):
+        return False
+    explicit_insert = bool(cleaned and _EXPLICIT_INSERT_TARGET_RE.search(cleaned))
+    if explicit_insert:
         return True
-    if frontmost_app and _WRITABLE_APP_RE.search(frontmost_app):
-        return True
+    # Analysis, explanation, and bug-diagnosis replies belong in StarDive's card,
+    # never auto-typed into whichever chat window happens to be in front.
+    if is_analysis_or_meta_query(cleaned):
+        return False
+    if frontmost_app:
+        return bool(_WRITABLE_APP_RE.search(frontmost_app))
     for turn in reversed(list(dialogue_history)[-2:]):
         if turn.user_text and _WRITABLE_APP_RE.search(turn.user_text):
             return True

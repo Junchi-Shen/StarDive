@@ -126,6 +126,8 @@ from freefall.stardive.focus_policy import (
     classify_ax_focus,
     describe_crop_region_zh,
     format_ax_focus_note,
+    is_user_meta_complaint_to_ai,
+    looks_like_ai_meta_reply,
     should_block_type_in_recipient_field,
 )
 from freefall.stardive.long_term_memory import (
@@ -594,6 +596,8 @@ def _failure_reply_message(rcpt: str, *, platform: str | None = None) -> str:
         return "目标控件当前处于禁用状态，未执行操作。"
     if base == "copy_failed":
         return "区域截图写入剪贴板失败，请重试。"
+    if base == "ai_meta_text_in_type":
+        return "已拦截向外部应用误输入助手状态或说明文本，未发送。"
     return "无法核实上一步是否生效，为防重复执行已停止。"
 
 
@@ -1904,6 +1908,7 @@ class QwenDirectLiveAgent:
                 query,
                 frontmost_app=frontmost_app,
                 dialogue_history=dialogue_history,
+                reply=reply,
             )
         )
         if can_auto_insert and focus_info.blocks_long_body_auto_insert:
@@ -2107,6 +2112,9 @@ class QwenDirectLiveAgent:
             "直接用 done 输出完整清晰的多行 Markdown（可用小标题、分点、代码块），严格满足用户要求的深度与字数，不要刻意压缩成一句话。\n"
             f"{next_rule + 2}. 发消息防误发与连续承接：若用户只说了“给某人发消息”但尚未说明具体内容，"
             "先打开对应聊天窗口并定位到该联系人，再用 done 告知已就绪并等待用户说出内容，严禁擅自编造或发送；"
+            "给指定联系人发带主题/字数要求的长消息时，须先打开应用并按拼音搜索核对聊天顶部确为该联系人（警惕同音异字，切勿发错人），"
+            "再把完整正文以单行 type 填入消息框并核对后发送；"
+            "严禁把助手自身的状态汇报、道歉、报错分析或用户对助手的吐槽/责备通过 type 输入到聊天框或编辑器（一律仅用 done 回复用户）；"
             "当用户随后说出内容或说“继续给他发……”时，直接承接当前聊天对象输入并发送新内容，切勿重复发送历史消息。\n"
             f"{next_rule + 3}. 多字段表单/写信与新建快捷键：新建窗口、邮件或文档优先用快捷键（{new_item_shortcut}），避免误点邻近列表项；"
             "在收件人/地址栏选完联系人后焦点通常仍停留在联系人标签后面，严禁直接输入正文，须先按 key tab 切换或点击下方正文空白区确认离开地址栏再输入正文，"
@@ -4862,6 +4870,7 @@ class QwenDirectLiveAgent:
         no_change_done_retries = 0
         prev_step_was_roi_no_change_click = False
         recipient_type_guard_retries = 0
+        ai_meta_type_guard_retries = 0
         overlay_draw_canvas_guard_retries = 0
         own_floating_window_retries = 0
         consecutive_stale_click_vetoes = 0
@@ -4897,6 +4906,7 @@ class QwenDirectLiveAgent:
             update_prompt = getattr(self.adapter, "update_system_prompt", None)
             if callable(update_prompt):
                 await update_prompt(base_prompt)
+        voice_text = native_vad_turn.transcript if native_vad_turn is not None else local_transcript
         if text_input:
             if self.context.voice_floor is not None:
                 goal = self.context.primary_goal
@@ -4937,11 +4947,13 @@ class QwenDirectLiveAgent:
             else:
                 self.context.retire_previous_items = False
             self._voice_question = ""
-            readonly_intent = is_readonly_intent(user_note)
+            readonly_intent = is_readonly_intent(user_note) or is_user_meta_complaint_to_ai(user_note)
             sensitive_intent = is_sensitive_intent(user_note)
         else:
-            readonly_intent = is_readonly_intent(local_transcript) if local_transcript else False
-            sensitive_intent = is_sensitive_intent(local_transcript) if local_transcript else False
+            readonly_intent = (
+                is_readonly_intent(voice_text) or is_user_meta_complaint_to_ai(voice_text) if voice_text else False
+            )
+            sensitive_intent = is_sensitive_intent(voice_text) if voice_text else False
 
         if (
             audio_pcm
@@ -4961,7 +4973,6 @@ class QwenDirectLiveAgent:
         visible_notes = self.context._visible_live_notes()
         if not sensitive_intent and visible_notes:
             sensitive_intent = is_sensitive_intent(visible_notes)
-        voice_text = native_vad_turn.transcript if native_vad_turn is not None else local_transcript
         if native_vad_turn is not None:
             voiced_ms = native_vad_turn.voiced_ms
         # Low speech share is only a risk signal when no final transcript exists.
@@ -6283,7 +6294,7 @@ class QwenDirectLiveAgent:
                     nonlocal turn_model_inspect, readonly_intent
                     nonlocal sensitive_intent, pending_confirm_for_turn
                     nonlocal roi_origin_global_point, roi_echo_retries, pre_click_done_retries, ui_error_retries
-                    nonlocal no_change_done_retries, recipient_type_guard_retries
+                    nonlocal no_change_done_retries, recipient_type_guard_retries, ai_meta_type_guard_retries
                     nonlocal overlay_draw_canvas_guard_retries, own_floating_window_retries
                     nonlocal consecutive_stale_click_vetoes
                     nonlocal turn_recipient_typed, turn_recipient_selected
@@ -6484,7 +6495,9 @@ class QwenDirectLiveAgent:
                             else ""
                         )
                         if live_native_tx:
-                            if not readonly_intent and is_readonly_intent(live_native_tx):
+                            if not readonly_intent and (
+                                is_readonly_intent(live_native_tx) or is_user_meta_complaint_to_ai(live_native_tx)
+                            ):
                                 readonly_intent = True
                             if not sensitive_intent and is_sensitive_intent(live_native_tx):
                                 sensitive_intent = True
@@ -6645,6 +6658,51 @@ class QwenDirectLiveAgent:
                                     "（6-24个轮廓点）分笔在画布空白区真正画出目标轮廓与细节。]"
                                 )
                                 rcpt, control = "overlay_draw_in_canvas_task", "observe"
+                            elif (
+                                cmd.verb == "type"
+                                and not readonly_intent
+                                and not self.bypass_gate
+                                and self.s.mode in ("drive", "background")
+                                and looks_like_ai_meta_reply(str(cmd.args.get("text", "")))
+                                and not (
+                                    (
+                                        goal_norm := re.sub(
+                                            r"\s+",
+                                            "",
+                                            voice_goal
+                                            or user_note
+                                            or local_transcript
+                                            or (
+                                                (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                                                if native_vad_turn is not None
+                                                else ""
+                                            )
+                                            or self.context.active_primary_goal_text
+                                            or "",
+                                        )
+                                    )
+                                    and (typed_prefix := re.sub(r"\s+", "", str(cmd.args.get("text", "")))[:12])
+                                    and len(typed_prefix) >= 6
+                                    and typed_prefix in goal_norm
+                                )
+                            ):
+                                roi_origin_global_point = None
+                                roi_echo_retries = 0
+                                viewport_stack.clear()
+                                if ai_meta_type_guard_retries < 1 and step_has_verify_budget:
+                                    ai_meta_type_guard_retries += 1
+                                    if "frame.inspect" in self.s.capabilities:
+                                        next_tier = "inspect"
+                                        next_inspect_src = "other"
+                                        next_inspect_roi = None
+                                    input_hint = (
+                                        "[防误输拦截：刚才试图用 type 向外部应用输入助手自身的状态汇报、道歉或报错说明，已拦截未输入！"
+                                        "切勿把助手回复或吐槽分析打进聊天框或编辑器；向用户汇报请用 done TEXT，"
+                                        "若确需向当前聊天对象发正文请只输入发给对方的正文内容。]"
+                                    )
+                                    rcpt, control = "ai_meta_text_in_type", "observe"
+                                else:
+                                    rcpt, control = "ai_meta_text_in_type", "failed"
                             elif (
                                 cmd.verb == "type"
                                 and recipient_type_guard_retries < 1
@@ -7350,11 +7408,17 @@ class QwenDirectLiveAgent:
                             and not interrupted
                             and step_native_turn.transcript
                         ):
+                            native_tx = step_native_turn.transcript.strip()
+                            native_slow_readonly = bool(
+                                readonly_intent
+                                or is_readonly_intent(native_tx)
+                                or is_user_meta_complaint_to_ai(native_tx)
+                            )
                             native_slow_reply, native_slow_status = await self._try_slow_brain_qa(
-                                step_native_turn.transcript.strip(),
+                                native_tx,
                                 authority=turn_authority,
                                 text_input=False,
-                                readonly=readonly_intent,
+                                readonly=native_slow_readonly,
                                 native_vad_turn=None,
                                 prestreamed_audio=False,
                                 generation=_turn_write_gen(),

@@ -130,6 +130,7 @@ RECEIPTS = frozenset(
         "roi_coord_frame_mismatch",
         "own_floating_window",
         "overlay_draw_in_canvas_task",
+        "ai_meta_text_in_type",
         "skipped_roi_mutated",
         "skipped_stale_context",
         "stale_target",

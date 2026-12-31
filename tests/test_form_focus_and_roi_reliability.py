@@ -22,15 +22,20 @@ from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent, _is_roi_fullscreen_coord_echo
 from freefall.server.session import HEADER, Session
 from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter, _WsTurn
+from freefall.stardive.context import DialogueExchange
 from freefall.stardive.dsl import ActionCommand
 from freefall.stardive.focus_policy import (
     classify_ax_focus,
     describe_crop_region_zh,
     format_ax_focus_note,
+    is_analysis_or_meta_query,
+    is_user_meta_complaint_to_ai,
+    looks_like_ai_meta_reply,
     looks_like_email_body_text,
     should_block_type_in_recipient_field,
 )
 from freefall.stardive.progress import TaskProgress
+from freefall.stardive.slow_brain import is_slow_brain_qa_intent, should_auto_insert_slow_reply
 
 
 def _jpeg_bytes(img: Image.Image, *, quality: int = 85) -> bytes:
@@ -1116,3 +1121,290 @@ def test_repeated_stale_target_clicks_exit_roi_and_escalate_escape_hint():
     assert adapter.crop_regions[3] is None, (
         f"expected full-screen inspect after 2nd stale_target: {adapter.crop_regions}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 10. Multi-step recipient send routing, anti-mis-type meta guard & complaint readonly
+# ---------------------------------------------------------------------------
+
+
+def test_multistep_recipient_send_stays_off_slow_brain_and_bug_analysis_never_auto_inserts():
+    # Requests naming an app/recipient to send to MUST stay on Qwen realtime so it navigates
+    # and verifies the recipient instead of hijacking into slow-brain and dumping into another chat.
+    for query in (
+        "在飞书给林清河发送200字的新年祝词",
+        "在飞书给林清河发200字的新年祝词",
+        "给林清河发一个200字的新年祝词",
+        "帮我写200字的新年祝词发给林清河",
+        "Write a 200-word greeting and send it to Alice",
+    ):
+        assert is_slow_brain_qa_intent(query) is False, query
+
+    # Pure long-form drafting (without navigating/sending to a named contact) stays on slow-brain.
+    assert is_slow_brain_qa_intent("帮我写一个200字的新年祝词") is True
+    assert is_slow_brain_qa_intent("帮我写一个600字的总结") is True
+
+    # Bug/error analysis and AI self-critiques must NEVER auto-insert into a frontmost chat app.
+    assert is_analysis_or_meta_query("详细分析一下刚才为什么会乱发消息") is True
+    assert should_auto_insert_slow_reply("详细分析一下刚才为什么会乱发消息", frontmost_app="Feishu") is False
+    assert should_auto_insert_slow_reply("深度分析一下这个交互逻辑的bug", frontmost_app="Feishu") is False
+    assert should_auto_insert_slow_reply("你是什么智障", frontmost_app="Feishu") is False
+    assert (
+        should_auto_insert_slow_reply(
+            "帮我写一个200字的新年祝词",
+            frontmost_app="Feishu",
+            reply="我已经将您要求的总结发送给林青河。",
+        )
+        is False
+    )
+    assert (
+        should_auto_insert_slow_reply(
+            "帮我写一个200字的新年祝词",
+            frontmost_app="Feishu",
+            reply="林清河你好，值此新春佳节之际，祝你新年快乐、阖家幸福、工作顺利、万事如意！",
+        )
+        is True
+    )
+    # A non-writable foreground app must not be overridden by stale chat history.
+    assert (
+        should_auto_insert_slow_reply(
+            "帮我写一个600字的总结",
+            frontmost_app="Safari",
+            dialogue_history=[DialogueExchange(1, "打开飞书", "已打开飞书")],
+        )
+        is False
+    )
+
+
+def test_user_meta_complaint_forces_readonly_and_preserves_positive_corrections():
+    for complaint in (
+        "你是什么智障",
+        "人工智障",
+        "你怎么乱发消息了",
+        "别发了，发错了",
+        "发送错了",
+        "这个交互逻辑有明显bug，怎么自己乱发消息",
+        "你在干什么",
+    ):
+        assert is_user_meta_complaint_to_ai(complaint) is True, complaint
+
+    # Positive mid-task corrections and explicit delegated send instructions stay actionable.
+    for actionable in (
+        "点错了，点右边那个",
+        "发送错了，重新发给林清河",
+        "把这段话发给林清河：你是不是傻",
+        "在飞书给林清河发送200字的新年祝词",
+    ):
+        assert is_user_meta_complaint_to_ai(actionable) is False, actionable
+
+    class _NoCmdWS:
+        def __init__(self) -> None:
+            self.cmds: list[str] = []
+            self.replies: list[str] = []
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            if msg.get("type") == "computer.commands":
+                for item in msg["data"]["cmds"]:
+                    self.cmds.append(item["line"])
+            elif msg.get("type") in ("say", "live.transcript"):
+                txt = str((msg.get("data") or {}).get("text") or "")
+                if txt:
+                    self.replies.append(txt)
+
+    async def run():
+        ws = _NoCmdWS()
+        s = Session(Config(stt="none"), ws)
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        s.state = {"frontmost_app": "Feishu"}
+        adapter = _ScriptedRealtimeAdapter(["type 你是什么智障\nkey enter\n"])
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s.live = agent
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((45, 55, 65)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await agent._run_utterance(None, "你是什么智障", text_input=True)
+        await agent.close()
+        return ws, agent
+
+    ws, agent = asyncio.run(run())
+    assert ws.cmds == [], f"Meta complaint must never dispatch OS input, got {ws.cmds}"
+    assert agent.stats["readonly_blocks"] >= 1
+
+
+def test_ai_meta_reply_type_guard_blocks_status_and_bug_critique_from_chat_input():
+    assert looks_like_ai_meta_reply("我已经将您要求的总结发送给林青河。") is True
+    assert looks_like_ai_meta_reply("抱歉，我刚才发错了消息。") is True
+    assert (
+        looks_like_ai_meta_reply(
+            "还错误触发了失控的消息发送逻辑，而且这个任务的交互逻辑本身就有明显bug：任务运行过程中只要检测到鼠标移动就会直接被打断。"
+        )
+        is True
+    )
+    assert looks_like_ai_meta_reply("林清河你好，祝你新年快乐，身体健康，工作顺利，万事如意！") is False
+
+    # Trace sanitizer must allow the new guard receipt.
+    line = format_agent_trace(
+        agent="stardive",
+        sid="ab12cd34",
+        ev="step",
+        verbs=["type"],
+        ctrl="observe",
+        rcpt=["ai_meta_text_in_type"],
+    )
+    assert sanitize_agent_trace_line(line) is not None
+
+    class _RecordTypeWS:
+        def __init__(self, holder: list[Session | None]) -> None:
+            self.holder = holder
+            self.cmds: list[str] = []
+            self.replies: list[str] = []
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            s = self.holder[0]
+            if msg.get("type") == "computer.commands" and s is not None:
+                loop = asyncio.get_running_loop()
+                for item in msg["data"]["cmds"]:
+                    self.cmds.append(item["line"])
+                    ack = {
+                        "type": "computer.command.results",
+                        "data": {
+                            "results": [
+                                {
+                                    "cmd_id": item["cmd_id"],
+                                    "ok": True,
+                                    "via": "hid-events",
+                                    "observed": {"via": "hid-events", "ax_result": "insertion_verified"},
+                                }
+                            ]
+                        },
+                    }
+                    loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(json.dumps(a))))
+            elif msg.get("type") in ("say", "live.transcript"):
+                txt = str((msg.get("data") or {}).get("text") or "")
+                if txt:
+                    self.replies.append(txt)
+
+    async def run_turns(script: list[str]) -> tuple[_RecordTypeWS, _ScriptedRealtimeAdapter]:
+        holder: list[Session | None] = [None]
+        ws = _RecordTypeWS(holder)
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        s.state = {"frontmost_app": "Feishu"}
+        adapter = _ScriptedRealtimeAdapter(script)
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s.live = agent
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((50, 60, 70)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await agent._run_utterance(None, "在飞书给林清河发送200字的新年祝词", text_input=True)
+        await agent.close()
+        return ws, adapter
+
+    # 1) First attempt blocked before OS dispatch; model recovers on step 1 with real greeting text.
+    ws1, adapter1 = asyncio.run(
+        run_turns(
+            [
+                "type 我已经将您要求的总结发送给林青河。\n",
+                "type 林清河你好，祝你新年快乐、身体健康、工作顺利！\n",
+                "done 已为林清河填入新年祝词\n",
+            ]
+        )
+    )
+    assert len(ws1.cmds) == 1
+    assert "林清河你好，祝你新年快乐" in ws1.cmds[0]
+    assert "我已经将您要求的总结" not in ws1.cmds[0]
+    assert any("防误输拦截" in t for t in adapter1.texts)
+
+    # 2) Repeated AI status text on retry STILL never dispatches to OS; fails safely with clear notice.
+    ws2, _ = asyncio.run(
+        run_turns(
+            [
+                "type 我已经将您要求的总结发送给林青河。\n",
+                "type 抱歉，我刚才发错了消息。\n",
+            ]
+        )
+    )
+    assert ws2.cmds == [], f"Repeated AI meta text must never reach OS, got {ws2.cmds}"
+    assert any("已拦截向外部应用误输入助手状态" in r for r in ws2.replies)
+
+
+def test_native_vad_transcript_enforces_readonly_and_blocks_slow_brain_bug_auto_insert(monkeypatch):
+    import brain_host
+    from test_qwen_native_vad import VOICE, _native_live, _NativeVadPeer, _RecordingClient, _until
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+    monkeypatch.delenv("STARDIVE_SLOW_BRAIN", raising=False)
+
+    class _FakeBugAnalysisProvider:
+        supports_images = True
+
+        async def stream(self, messages, *, images=(), max_tokens=2400, reasoning_effort=None):
+            yield "交互逻辑本身就有明显bug：任务运行过程中只要检测到鼠标移动就会直接被打断。"
+
+    async def run():
+        # Case A: Native VAD complaint ("你是什么智障") with empty local_transcript MUST block `type` in Feishu!
+        client1 = _RecordingClient()
+        client1.session.platform, client1.session.capture_mode, client1.session.target_app = "macos", "screen", None
+        client1.session.state = {"frontmost_app": "Feishu"}
+        peer1 = _NativeVadPeer(
+            vad_replies=[
+                {
+                    "transcript": "你是什么智障",
+                    "reply": "type 你是什么智障\n",
+                }
+            ]
+        )
+        async with _native_live(monkeypatch, [peer1], client=client1) as (a1, c1, mic1, _dial1):
+            await mic1.feed(12, VOICE)
+            await _until(lambda: a1.turn is not None and a1.turn.done())
+            assert c1.commands == [], f"Native VAD complaint must never type into Feishu: {c1.commands}"
+            assert a1.stats["readonly_blocks"] >= 1
+
+        # Case B: Native VAD bug analysis with frontmost Feishu MUST NOT auto-insert into Feishu chat!
+        client2 = _RecordingClient()
+        client2.session.platform, client2.session.capture_mode, client2.session.target_app = "macos", "screen", None
+        client2.session.state = {"frontmost_app": "Feishu"}
+        peer2 = _NativeVadPeer(
+            vad_replies=[
+                {
+                    "transcript": "详细分析一下刚才为什么会乱发消息",
+                    "reply": "done 简短快脑回答\n",
+                }
+            ]
+        )
+        async with _native_live(monkeypatch, [peer2], client=client2) as (a2, c2, mic2, _dial2):
+            a2._slow_provider = _FakeBugAnalysisProvider()
+            await mic2.feed(12, VOICE)
+            await _until(lambda: a2.turn is not None and a2.turn.done())
+            assert a2.stats["slow_brain_turns"] == 1
+            assert c2.commands == [], f"Bug analysis must NEVER auto-insert into Feishu: {c2.commands}"
+            assert any("交互逻辑本身就有明显bug" in ans for ans in c2.answers)
+
+    asyncio.run(run())

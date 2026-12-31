@@ -277,3 +277,126 @@ def describe_crop_region_zh(crop_region: tuple[float, float, float, float] | Non
     w_pct = max(1, min(100, round(cw / 10.0)))
     h_pct = max(1, min(100, round(ch / 10.0)))
     return f"当前仅含整屏{pos}约{w_pct}%×{h_pct}%区域"
+
+
+# ---------------------------------------------------------------------------
+# Anti-mis-type & meta-complaint guards (content/interaction semantics only)
+# ---------------------------------------------------------------------------
+
+# Utterances that scold, insult, or report bugs about the assistant itself.
+_USER_AI_COMPLAINT_RE = re.compile(
+    r"(?:(?:你|这(?:个)?(?:软件|程序|助手|玩意|东西)?)(?:是什么|是不是|真是|太|好)?(?:智障|人工智障|白痴|傻逼|傻瓜|笨蛋|蠢货|废柴|垃圾|弱智|蠢死了|笨死了|瞎了)|"
+    r"你有病吧|你傻吗|你蠢吗|什么破玩意|什么垃圾(?:软件|助手|东西)|真(?:是)?智障|人工智障|"
+    r"你在(?:干什么|干嘛|搞什么|做什么|发什么疯|胡搞什么)|"
+    r"(?:怎么|为什么|咋|居然|竟然|又)(?:自己)?(?:乱|胡乱|误)?(?:发消息|发出去|发送|发错|点错|打错|写错|输错|乱发|乱点|乱打|乱输)|"
+    r"(?:^|[，,。！？\s])(?:别|不要|千万别|停下来别)?(?:乱发|胡乱发|误发|发错了|发送错了|点错了|打错了|写错了|输错了|发错人了)(?:[，,。！？!?\s]|$)|"
+    r"(?:交互|命令|执行|发送)逻辑.{0,8}(?:bug|漏洞|偏差|问题|出错|失控)|"
+    r"(?:程序|助手|系统).{0,6}(?:失控|乱发|自己发出去)|"
+    r"把.{0,12}(?:吐槽|骂人|攻击性|不该输出).{0,8}发(?:了)?出去|"
+    r"\b(?:what\s+is\s+wrong\s+with\s+you|are\s+you\s+(?:stupid|dumb|crazy|broken)|"
+    r"why\s+did\s+you\s+(?:send|type|click)\s+(?:that|the\s+wrong)|stop\s+sending\s+random)\b)",
+    re.I,
+)
+
+# Explicit delegation where the user intends to send/quote a message to someone else.
+_EXPLICIT_DELEGATED_MESSAGE_RE = re.compile(
+    r"(?:(?<!乱)(?<!误)(?<!错)(?<!别)(?<!不要)(?:帮我|替我|请)?(?:发给|发送给|回复(?:他|她|对方)|跟(?:他|她)说|告诉(?:他|她)|转告)|"
+    r"(?:输入|打进|写进)(?:下面|以下|这句|这段)|"
+    r"\b(?:reply\s+to\s+(?:him|her|them)|tell\s+(?:him|her|them)|send\s+(?:him|her|them)\s+['\"“]))",
+    re.I,
+)
+
+# Mistake/complaint verb phrases stripped before checking for a positive replacement action.
+_COMPLAINT_ERROR_PHRASE_RE = re.compile(
+    r"(?:(?:怎么|为什么|咋|别|不要|千万别|居然|竟然|又)?(?:自己|自动)?(?:乱|胡乱|误)?(?:发送|发|点|打|写|输)(?:错|乱|出去了?)|"
+    r"(?:别|不要|千万别|怎么|为什么).{0,6}(?:乱|胡乱)?(?:发送|发给|发消息|发出去|点击?|输入|操作)|"
+    r"把.{0,12}(?:吐槽|骂人|攻击性|不该输出).{0,8}发(?:了)?出去)",
+    re.I,
+)
+
+# Assistant status narration, apologies, or self-critiques that must NEVER be typed into external apps.
+_AI_META_REPLY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:好的[，,。！\s]*)?(?:我)?(?:已经|已)(?:成功)?(?:将|把|帮您|帮你|为您|为你)"
+        r".{0,28}(?:发送给|发给|发送到|填[写入]到|输入到|打开了|点击了|完成了|处理完成)"
+    ),
+    re.compile(
+        r"^(?:我)?(?:已|已经)(?:成功)?(?:为您|为你|帮您|帮你)"
+        r"(?:发送|提交|打开|完成|填入|整理好|处理好)"
+    ),
+    re.compile(
+        r"^(?:已填入当前输入框|已生成正文（|检测到任务停滞|当前进度与笔记已保存|"
+        r"当前处于只读模式|未通过本地安全确认|无法核实上一步是否生效|当前请求仅做说明或标注)"
+    ),
+    re.compile(
+        r"^(?:非常|实在)?(?:抱歉|对不起|不好意思)[，,、\s]*(?:我)?(?:刚才|刚刚|未能|无法|没有找到|发错了|点错了|出错了|误发)"
+    ),
+    re.compile(
+        r"(?:错误触发了.{0,12}(?:发送|执行)逻辑|失控的消息发送逻辑|"
+        r"把不该输出的吐槽内容.{0,8}发了出去|交互逻辑本身就有.{0,6}bug|"
+        r"程序自己失控乱发消息|命令执行的逻辑出了偏差|"
+        r"任务运行过程中只要检测到鼠标移动就会直接被打断|"
+        r"检测到任务停滞（|当前进度与笔记已保存，请指示下一步)"
+    ),
+    re.compile(
+        r"^(?:I\s+have\s+(?:already\s+)?(?:sent|typed|opened|completed)\s+(?:the\s+)?(?:requested|summary|message)|"
+        r"Sorry,\s+I\s+(?:accidentally|failed\s+to|could\s+not))",
+        re.I,
+    ),
+)
+
+# Read-only analysis / explanation / bug-review queries whose output belongs in the
+# assistant card rather than auto-inserted into whatever chat/editor happens to be focused.
+_ANALYSIS_OR_META_QUERY_RE = re.compile(
+    r"(?:(?:深度|详细|全面|系统|仔细)?(?:分析|剖析|拆解|解读|解释|排查|诊断|评估|对比)|"
+    r"为什么(?:会|刚才|刚刚)?(?:报错|出错|失败|乱发|发错|点错|打断|卡住|失控|停滞)|"
+    r"(?:复盘|梳理|总结)一下.{0,12}(?:原因|问题|bug|报错|翻车|失控|故障)|"
+    r"\b(?:analy[sz]e|analysis|explain|diagnose|debug|deep[- ]?dive|post[- ]?mortem|why\s+did)\b)",
+    re.I,
+)
+
+
+def is_user_meta_complaint_to_ai(text: str | None) -> bool:
+    """Return True when the user is scolding/insulting the assistant or complaining about an agent bug.
+
+    Forces read-only handling so frustrated remarks directed at StarDive are never typed or sent
+    into a focused external chat or editor, while preserving mid-task corrections that specify a
+    replacement desktop action (e.g. "点错了，点右边那个") and explicit delegated quotes.
+    """
+    from freefall.audio.utterance import clean_transcript
+    from freefall.stardive.intent import _NEGATED_OR_HOWTO, _WRITE_INTENT
+
+    cleaned = clean_transcript(text or "")
+    if not cleaned:
+        return False
+    if not _USER_AI_COMPLAINT_RE.search(cleaned):
+        return False
+    if _EXPLICIT_DELEGATED_MESSAGE_RE.search(cleaned):
+        return False
+    remaining = _COMPLAINT_ERROR_PHRASE_RE.sub(" ", cleaned)
+    remaining, _ = _NEGATED_OR_HOWTO.subn(" ", remaining)
+    if _WRITE_INTENT.search(remaining):
+        return False
+    return True
+
+
+def looks_like_ai_meta_reply(text: str | None) -> bool:
+    """Return True when `text` looks like an AI assistant status report, apology, or bug analysis.
+
+    Such text belongs in StarDive's own answer card (`done`) and must never be typed into an
+    external application's input field.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    return any(pat.search(cleaned) for pat in _AI_META_REPLY_PATTERNS)
+
+
+def is_analysis_or_meta_query(text: str | None) -> bool:
+    """Return True when a long-form query asks for explanation/analysis/debugging rather than a draft."""
+    from freefall.audio.utterance import clean_transcript
+
+    cleaned = clean_transcript(text or "")
+    if not cleaned:
+        return False
+    return bool(_ANALYSIS_OR_META_QUERY_RE.search(cleaned))
