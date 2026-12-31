@@ -39,6 +39,7 @@ def test_typed_request_without_key_says_no_key_for_the_provider(monkeypatch):
             await _send(ws, "input.text.append", text="open the Downloads folder in Finder")
             err = await _next_error(ws)
             assert err["code"] == "missing_key"
+            assert err["terminal"] is True and err["category"] == "config" and "task_id" not in err
             assert err["message"][:40] == "No key for OpenRouter. Add it in Setting"
             assert "OPENROUTER_API_KEY" in err["message"]
             assert s.job is None and s.tasks.list() == []
@@ -57,8 +58,8 @@ def test_spoken_request_without_key_says_no_key_not_speech_failure(monkeypatch):
             err = await _next_error(ws)
             assert err == {
                 "code": "missing_key",
-                "category": "config",
                 "terminal": True,
+                "category": "config",
                 "message": "No key for Anthropic. Add it in Settings > Models, or export ANTHROPIC_API_KEY=<your key>.",
             }
             assert s.job is None
