@@ -105,6 +105,12 @@ the checkout. It checks recorded trial counts and regenerates the published
 page in memory. See the [regression guide](scripts/bench_regressions.md)
 for speech endpoint controls and comparisons of saved reports.
 
+The archive can legitimately contain unsuccessful trials. A passing archive
+check certifies its accounting only. For a fresh evaluation, use the scoring
+commands in [Benchmark exit status](scripts/benchmark-status.md). Keep the raw
+output on failure and propagate the process exit code. Do not use
+`--report-only` for acceptance checks.
+
 ## Rules
 
 1. **Tests stay offline.** No network, no real screen injection. Use `providers/fake.py`, `decide/fake.py`, `httpx.MockTransport` and synthetic frames.
