@@ -17,6 +17,7 @@ import os
 import re
 import ssl
 import time
+import unicodedata
 import weakref
 from contextlib import suppress
 from dataclasses import dataclass
@@ -38,8 +39,10 @@ from freefall.providers._http import (
     ws_send_bounded,
 )
 from freefall.providers.base import ProviderError
+from freefall.redact import MARK as REDACT_MARK
+from freefall.server.action_approval import sensitive_intent as is_sensitive_intent
 from freefall.stardive.audio import CHUNK_BYTES, wait_for_qwen_session
-from freefall.stardive.context import ContextManager
+from freefall.stardive.context import ContextManager, contains_sensitive_secret, sanitize_memory_text
 from freefall.stardive.vision import REALTIME_MAX_IMAGE_BYTES, ScaledFrame, ensure_realtime_image_cap
 from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
 
@@ -51,6 +54,22 @@ _AUTHORIZATION_TTL_S = 300
 hosted_connect = ws_connect
 WireObserver = Callable[[int, str, str | bytes], None]
 _MAX_GOAL_PCM = 16000 * 2 * 20  # 20 s of mono PCM16
+
+
+def _sanitize_pinned_voice_transcript(raw: str) -> str:
+    """Defense-in-depth sanitizer preventing secrets/sensitive speech or annotation breakout."""
+    text = " ".join((raw or "").split()).strip()
+    if not text or contains_sensitive_secret(text) or is_sensitive_intent(text):
+        return ""
+    cleaned = " ".join(sanitize_memory_text(text).split()).strip()
+    if not cleaned or REDACT_MARK in cleaned:
+        return ""
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) not in ("Cc", "Cf"))
+    cleaned = cleaned.replace("[", "(").replace("]", ")")
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned or contains_sensitive_secret(cleaned) or is_sensitive_intent(cleaned):
+        return ""
+    return cleaned[:240]
 
 
 @dataclass
@@ -633,6 +652,9 @@ def _ws_is_closed(ws: object | None) -> bool:
 
 class QwenRealtimeAdapter(ModelSessionAdapter):
     arch = "realtime_ws"
+    _ws_observed_image_tokens: int = 0
+    _ws_base_compactions: int | None = None
+    _ws_clean_resets: int = 0
 
     def __init__(
         self,
@@ -691,6 +713,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._goal_context: weakref.ref[ContextManager] | None = None
         self._goal_step: int = 0
         self._ws_pruned_items: int = 0
+        self._ws_observed_image_tokens: int = 0
+        self._ws_base_compactions: int | None = None
+        self._ws_clean_resets: int = 0
         self._prestreamed = bytearray()
         self._recovery_allowed: bool = True
         self._hydrated_recovered: bool = False
@@ -724,12 +749,18 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             self._stale_pinned_ids.append(self._goal_item_id)
             self._goal_item_id = None
 
+    def needs_clean_reset_for_independent_turn(self) -> bool:
+        """True when the open WS has server-retained image tokens that `item.delete` cannot clear."""
+        return self._ws is not None and getattr(self, "_ws_observed_image_tokens", 0) > 0
+
     def _reset_socket_state(self, *, preserve_goal: bool = False) -> None:
         self._sent_any_audio = False
         self._acked_system_prompt = None
         self._acked_turn_detection = None
         self._acked_transcription = None
         self._ws_turn_items.clear()
+        self._ws_observed_image_tokens = 0
+        self._ws_base_compactions = None
         self._goal_item_id = None
         self._pinned_audio_item_id = None
         self._stale_pinned_ids.clear()
@@ -1345,7 +1376,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         if ws is None:
             context.retire_previous_items = False
             self._ws_turn_items.clear()
+            self._ws_base_compactions = None
             self._stale_pinned_ids.clear()
+            return
+        if self.needs_clean_reset_for_independent_turn():
+            context.retire_previous_items = False
+            self._ws_clean_resets = int(getattr(self, "_ws_clean_resets", 0) or 0) + 1
+            await self.retire_socket(abort=False, preserve_goal=False)
             return
         deleting: set[str] = set()
         try:
@@ -1376,6 +1413,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     self._ws_pruned_items += 1
                     deleting.add(iid)
         self._ws_turn_items.clear()
+        self._ws_base_compactions = context.compactions
 
     async def _retire_on_native_vad_error(
         self,
@@ -1416,6 +1454,29 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 if self._ws is ws:
                     await self._retire_socket(abort=True, preserve_goal=True)
             raise ConnectionError("native VAD socket not open")
+        if (
+            not steering
+            and not preserve_paused_goal
+            and getattr(context, "retire_previous_items", False)
+            and self.needs_clean_reset_for_independent_turn()
+        ):
+            if self._resolved_vad_for is not None:
+                vad_type, enable_transcription = self._resolved_vad_for
+            else:
+                vad_type = self.active_vad_type or "semantic_vad_ec"
+                enable_transcription = bool(self._acked_transcription)
+            prompt = self._system_prompt or context.system_prompt
+            self._ws_clean_resets = int(getattr(self, "_ws_clean_resets", 0) or 0) + 1
+            await self.retire_socket(abort=False, preserve_goal=False)
+            await self.open_native_vad(
+                prompt,
+                vad_type=vad_type,
+                enable_transcription=enable_transcription,
+            )
+            ws = self._ws
+            if ws is None:
+                raise ConnectionError("native VAD socket not open")
+            context.retire_previous_items = False
         try:
             window_enabled = self.max_hot_ws_turns is not None and self.max_hot_ws_turns > 0
             ctx_step = int(getattr(context, "step_count", 0))
@@ -1494,7 +1555,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         self._ws_pruned_items += 1
                         deleting.add(oid)
                 previous = self._ws_turn_items[-1] if self._ws_turn_items else None
-                compacted = context.compactions != (previous.compactions if previous else 0)
+                if previous is None and self._ws_base_compactions is None:
+                    self._ws_base_compactions = context.compactions
+                compacted = context.compactions != (
+                    previous.compactions if previous else self._ws_base_compactions
+                )
                 snapshot = ""
                 if pruning or reopened or compacted:
                     if reopened and hasattr(context, "build_recovery_packet"):
@@ -1575,9 +1640,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 and not self._active_voice_goal
                 and self._pinned_voice_transcript
             ):
-                preamble_parts.append(
-                    f"[Earlier voice goal before interruption/pause (in-memory context): {self._pinned_voice_transcript}]"
-                )
+                safe_pinned = _sanitize_pinned_voice_transcript(self._pinned_voice_transcript)
+                if safe_pinned:
+                    preamble_parts.append(
+                        f"[Earlier voice goal before interruption/pause (in-memory context): {safe_pinned}]"
+                    )
+                else:
+                    self._pinned_voice_transcript = ""
 
             if extra_text.strip():
                 preamble_parts.append(extra_text.strip())
@@ -1626,6 +1695,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         prep: dict[str, object],
         cancel_event: asyncio.Event | None = None,
         idle_abort_event: asyncio.Event | None = None,
+        preserve_goal_on_cancel: Callable[[], bool] | None = None,
         output_ids: set[str] | None = None,
         on_speech_started: Callable[[], None] | None = None,
         on_speech_stopped: Callable[[], None] | None = None,
@@ -1787,7 +1857,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         and not prep.get("preserve_paused_goal")
                         and not self._active_voice_goal
                     ):
-                        self._pinned_voice_transcript = transcript.strip()[:240]
+                        self._pinned_voice_transcript = _sanitize_pinned_voice_transcript(transcript)
                     if on_transcript_completed is not None:
                         on_transcript_completed(transcript)
                 elif et == "conversation.item.created":
@@ -1838,6 +1908,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     in_det = usage.get("input_tokens_details") or {}
                     tel.audio_tokens = int(in_det.get("audio_tokens") or 0)
                     tel.image_tokens = int(in_det.get("video_tokens") or in_det.get("image_tokens") or 0)
+                    if self._ws is ws and tel.image_tokens > self._ws_observed_image_tokens:
+                        self._ws_observed_image_tokens = tel.image_tokens
                     tel.cached_tokens = int(in_det.get("cached_tokens") or 0)
                     break
                 elif et == "error":
@@ -1898,8 +1970,12 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             raise
         finally:
             if not completed and not idle_aborted and self._ws is ws:
-                self._recovery_allowed = recoverable_drop
-                await self._retire_socket(abort=True, preserve_goal=recoverable_drop)
+                keep_prior_goal = bool(
+                    recoverable_drop
+                    or (preserve_goal_on_cancel is not None and preserve_goal_on_cancel())
+                )
+                self._recovery_allowed = keep_prior_goal
+                await self._retire_socket(abort=True, preserve_goal=keep_prior_goal)
 
         end = time.monotonic()
         tel.total_ms = (end - (t0 or end)) * 1000.0
@@ -1926,6 +2002,18 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             if audio_pcm is not None and not audio_pcm.startswith(self._prestreamed):
                 raise ValueError("invalid audio prefix")
             prestreamed_audio = bool(required_prefix_bytes)
+        if (
+            required_prefix_bytes is None
+            and not self._prestreamed
+            and getattr(context, "retire_previous_items", False)
+            and self.needs_clean_reset_for_independent_turn()
+        ):
+            next_text_goal = "" if audio_pcm else self._active_voice_goal
+            self._ws_clean_resets = int(getattr(self, "_ws_clean_resets", 0) or 0) + 1
+            await self.retire_socket(abort=False, preserve_goal=False)
+            if next_text_goal:
+                self._active_voice_goal = next_text_goal
+            context.retire_previous_items = False
         if self._ws is None:
             await self.open(context.system_prompt)
         elif not self._prestreamed and (
@@ -1997,6 +2085,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
     ) -> AsyncIterator[str]:
         if recalled_frame is None:
             recalled_frame = context.latest_recalled_frame()
+        initial_user_text = (user_text or "").strip()
 
         # VAD owns the complete utterance. A delayed append or a cancelled
         # utterance can leave a partial or unrelated buffer on the socket.
@@ -2201,7 +2290,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 pending_pin_create = True
 
             previous = self._ws_turn_items[-1] if self._ws_turn_items else None
-            compacted = context.compactions != (previous.compactions if previous else 0)
+            if previous is None and self._ws_base_compactions is None:
+                self._ws_base_compactions = context.compactions
+            compacted = context.compactions != (previous.compactions if previous else self._ws_base_compactions)
             snapshot = ""
             if pruning or reopened or compacted:
                 if reopened and hasattr(context, "build_recovery_packet"):
@@ -2255,7 +2346,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     snapshot = _sanitize_snapshot_for_roi(snapshot)
                 user_text = f"{snapshot}\n{user_text}" if user_text else snapshot
 
-        raw_ltm_query = (user_text or "").strip() if not has_audio else ""
+        raw_ltm_query = (
+            initial_user_text
+            if (not has_audio and initial_user_text and not initial_user_text.startswith("["))
+            else ""
+        )
         if self.live_context:
             extra = self.live_context()
             key = hashlib.sha256(extra.encode()).hexdigest() if extra else ""
@@ -2593,6 +2688,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 in_det = usage.get("input_tokens_details") or {}
                 tel.audio_tokens = int(in_det.get("audio_tokens") or 0)
                 tel.image_tokens = int(in_det.get("video_tokens") or in_det.get("image_tokens") or 0)
+                if self._ws is ws and tel.image_tokens > self._ws_observed_image_tokens:
+                    self._ws_observed_image_tokens = tel.image_tokens
                 tel.cached_tokens = int(in_det.get("cached_tokens") or 0)
                 break
             elif et == "error":
