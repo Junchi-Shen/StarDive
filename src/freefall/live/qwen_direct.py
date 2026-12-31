@@ -126,8 +126,10 @@ from freefall.stardive.focus_policy import (
     classify_ax_focus,
     describe_crop_region_zh,
     format_ax_focus_note,
+    is_calculator_compute_goal,
     is_user_meta_complaint_to_ai,
     looks_like_ai_meta_reply,
+    looks_like_calculator_word_function_type,
     should_block_type_in_recipient_field,
 )
 from freefall.stardive.long_term_memory import (
@@ -375,6 +377,8 @@ _STICKY_ROI_HARD_EXIT_RCPTS = (
     "->no_change_done_retry",
     "->own_floating_window",
     "->overlay_draw_in_canvas_task",
+    "->ai_meta_text_in_type",
+    "->calc_word_func_in_type",
 )
 
 
@@ -459,6 +463,7 @@ class _InspectROIRequest:
     funnel_level: int = 1
     returning_to_parent: bool = False
     sticky: bool = False
+    window_snap: bool = False
 
 
 @dataclass(frozen=True)
@@ -598,6 +603,8 @@ def _failure_reply_message(rcpt: str, *, platform: str | None = None) -> str:
         return "区域截图写入剪贴板失败，请重试。"
     if base == "ai_meta_text_in_type":
         return "已拦截向外部应用误输入助手状态或说明文本，未发送。"
+    if base == "calc_word_func_in_type":
+        return "已拦截向计算器直接输入英文函数名（会误触单键快捷键），请改用计算器按键或原生快捷键重试。"
     return "无法核实上一步是否生效，为防重复执行已停止。"
 
 
@@ -4871,6 +4878,8 @@ class QwenDirectLiveAgent:
         prev_step_was_roi_no_change_click = False
         recipient_type_guard_retries = 0
         ai_meta_type_guard_retries = 0
+        calc_func_type_guard_retries = 0
+        calc_guidance_injected = False
         overlay_draw_canvas_guard_retries = 0
         own_floating_window_retries = 0
         consecutive_stale_click_vetoes = 0
@@ -5643,6 +5652,7 @@ class QwenDirectLiveAgent:
                     step_crop_box = None
                     step_crop_region = None
                     step_crop_active = False
+                    step_l1_window_snapped = False
                     step_roi_request: _InspectROIRequest | None = None
                     step_requested_region: tuple[int, int, int, int] | None = None
                     native_roi_frame: Frame | None = None
@@ -5942,6 +5952,14 @@ class QwenDirectLiveAgent:
                     step_crop_box = scaled.crop_box
                     step_crop_region = scaled.crop_region
                     step_crop_active = step_crop_region is not None or step_crop_box is not None
+                    step_l1_window_snapped = bool(
+                        step_crop_active
+                        and step_roi_request is not None
+                        and step_roi_request.funnel_level == 1
+                        and step_roi_request.bbox is None
+                        and not step_roi_request.returning_to_parent
+                        and (step_roi_request.focus is not None or step_roi_request.window_snap)
+                    )
                     if step_crop_region is not None:
                         last_roi_region = _freeze_crop_region(step_crop_region)
                     if scaled.tier == "inspect" or step_crop_active:
@@ -6042,12 +6060,41 @@ class QwenDirectLiveAgent:
                     if audio_only_confirm_step or self.s.mode not in ("drive", "background")
                     else format_ax_focus_note(self._current_ax_focus())
                 )
+                step_goal_text = (
+                    voice_goal
+                    or user_note
+                    or local_transcript
+                    or (
+                        (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                        if native_vad_turn is not None
+                        else ""
+                    )
+                    or self.context.active_primary_goal_text
+                    or ""
+                )
+                calc_note = ""
+                if (
+                    not calc_guidance_injected
+                    and not audio_only_confirm_step
+                    and self.s.mode in ("drive", "background")
+                    and not readonly_intent
+                    and is_calculator_compute_goal(step_goal_text)
+                ):
+                    calc_guidance_injected = True
+                    calc_note = (
+                        "[计算器操作要点：切科学模式优先用快捷键（macOS 用 key cmd+2，Windows 用 key alt+2）；"
+                        "密集小按键（如 ²√x 与 ³√x/x²）看不清先用 inspect X Y W H 放大再点；"
+                        "严禁向计算器 type 英文函数名（如 sqrt/sin/cos，会误触单键快捷键打出乱码；macOS 平方根快捷键可用 key option+v）；"
+                        "复合算式拆成单步核验（例如算 2×√2 先单独算 √2 确认主显示区为 1.4142...，再乘 2 按 = 确认 2.8284...）；"
+                        "一旦显示区出现错式或乱码，立刻按 key escape 或点 AC/C 清空重算，严禁在错式上继续盲点；"
+                        "done 前核对主显示区数值与心算估算一致。]"
+                    )
                 step_start_page_key = self._current_page_key()
                 turn_rec = self.context.start_turn(
                     user_text=pending_text,
                     frame=scaled,
                     cursor_norm=cursor_norm,
-                    sei_note="\n".join(filter(None, (crop_hint, focus_note, stale_frame_note, step_review))),
+                    sei_note="\n".join(filter(None, (crop_hint, focus_note, calc_note, stale_frame_note, step_review))),
                     receipt=last_receipt,
                     recalled_frame=recalled_frame,
                     frame_tag="" if audio_only_confirm_step else barrier.step_tag(observed_frame),
@@ -6068,7 +6115,7 @@ class QwenDirectLiveAgent:
                 # The realtime audio path sends only explicit text on the first step.
                 step_text = (
                     turn_rec.user_text
-                    if (marker is not None or step_review or step_crop_active or bool(crop_hint))
+                    if (marker is not None or step_review or step_crop_active or bool(crop_hint) or bool(calc_note))
                     else pending_text
                 )
                 speech_cursor = None
@@ -6295,6 +6342,7 @@ class QwenDirectLiveAgent:
                     nonlocal sensitive_intent, pending_confirm_for_turn
                     nonlocal roi_origin_global_point, roi_echo_retries, pre_click_done_retries, ui_error_retries
                     nonlocal no_change_done_retries, recipient_type_guard_retries, ai_meta_type_guard_retries
+                    nonlocal calc_func_type_guard_retries
                     nonlocal overlay_draw_canvas_guard_retries, own_floating_window_retries
                     nonlocal consecutive_stale_click_vetoes
                     nonlocal turn_recipient_typed, turn_recipient_selected
@@ -6703,6 +6751,39 @@ class QwenDirectLiveAgent:
                                     rcpt, control = "ai_meta_text_in_type", "observe"
                                 else:
                                     rcpt, control = "ai_meta_text_in_type", "failed"
+                            elif (
+                                cmd.verb == "type"
+                                and not readonly_intent
+                                and not self.bypass_gate
+                                and self.s.mode in ("drive", "background")
+                                and looks_like_calculator_word_function_type(str(cmd.args.get("text", "")))
+                                and is_calculator_compute_goal(
+                                    voice_goal
+                                    or user_note
+                                    or local_transcript
+                                    or (
+                                        (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                                        if native_vad_turn is not None
+                                        else ""
+                                    )
+                                    or self.context.active_primary_goal_text
+                                    or ""
+                                )
+                            ):
+                                roi_origin_global_point = None
+                                roi_echo_retries = 0
+                                viewport_stack.clear()
+                                if calc_func_type_guard_retries < 2 and step_has_verify_budget:
+                                    calc_func_type_guard_retries += 1
+                                    input_hint = (
+                                        "[防误输拦截：桌面计算器不支持直接键入英文函数名（如 sqrt/sin/cos），"
+                                        "字母会误触计算器单键快捷键导致错式，已拦截未输入！"
+                                        "请先按 key escape 或点 AC/C 确保显示区干净，再分步点击计算器功能键"
+                                        "（如先输入数字 2 再点 ²√x 确认 1.4142...，macOS 也可按 key option+v；确认无误后再乘 2 按 =）。]"
+                                    )
+                                    rcpt, control = "calc_word_func_in_type", "observe"
+                                else:
+                                    rcpt, control = "calc_word_func_in_type", "failed"
                             elif (
                                 cmd.verb == "type"
                                 and recipient_type_guard_retries < 1
@@ -8130,11 +8211,27 @@ class QwenDirectLiveAgent:
                     ):
                         next_tier = "inspect"
                         next_inspect_src = "sticky_roi"
-                        next_inspect_roi = _InspectROIRequest(
-                            exact_region=_freeze_crop_region(step_crop_region),
-                            sticky=True,
-                            funnel_level=1,
-                        )
+                        cx, cy, cw, ch = step_crop_region
+                        if step_l1_window_snapped and (cw < 450.0 or ch < 450.0):
+                            # Re-issue an L1 window-snap centered on the compact window so resizing
+                            # (e.g., Basic -> Scientific Calculator or opening a side drawer)
+                            # immediately re-encloses 100% of the expanded window instead of clipping it.
+                            next_inspect_roi = _InspectROIRequest(
+                                focus=(
+                                    max(0, min(999, round(cx + cw / 2.0))),
+                                    max(0, min(999, round(cy + ch / 2.0))),
+                                ),
+                                sticky=True,
+                                funnel_level=1,
+                                window_snap=True,
+                            )
+                        else:
+                            next_inspect_roi = _InspectROIRequest(
+                                exact_region=_freeze_crop_region(step_crop_region),
+                                sticky=True,
+                                funnel_level=1,
+                                window_snap=step_l1_window_snapped,
+                            )
                         sticky_roi_steps += 1
                         sticky_roi_no_change_streak = sticky_roi_no_change_streak + 1 if step_no_visual_change else 0
                         if not viewport_stack:

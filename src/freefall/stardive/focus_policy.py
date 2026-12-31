@@ -400,3 +400,46 @@ def is_analysis_or_meta_query(text: str | None) -> bool:
     if not cleaned:
         return False
     return bool(_ANALYSIS_OR_META_QUERY_RE.search(cleaned))
+
+
+# ---------------------------------------------------------------------------
+# Dense-keypad / calculator computation semantics (cross-platform)
+# ---------------------------------------------------------------------------
+
+_CALC_COMPUTE_GOAL_RE = re.compile(
+    r"(?:计算器|科学计算|根号|平方根|立方根|开方|开根号|三角函数|正弦|余弦|正切|对数|次方|幂运算|阶乘|"
+    r"\b(?:calculator|scientific\s+mode|sqrt|square\s+root|cube\s+root|factorial)\b)",
+    re.I,
+)
+_CODE_OR_SHEET_CONTEXT_RE = re.compile(
+    r"(?:python|javascript|typescript|terminal|shell|bash|zsh|excel|sheets|numbers|表格|公式|代码|脚本|终端|vscode|cursor)",
+    re.I,
+)
+# Bare English math function names that trigger destructive single-letter hotkeys
+# (e.g. s=sin, r=1/x, t=tan, c=cos, l=ln) when typed directly into desktop calculators.
+_CALC_WORD_FUNC_RE = re.compile(
+    r"(?:^|[^a-zA-Z])(?:sqrt|cbrt|sin|cos|tan|asin|acos|atan|sinh|cosh|tanh|log10|log2|log|ln|exp|abs|pow)(?:\s*\(|$|\s*\d)",
+    re.I,
+)
+
+
+def is_calculator_compute_goal(text: str | None) -> bool:
+    """Return True when the user requests desktop calculator / scientific math computation
+    (excluding code editors, terminals, and spreadsheet formula tasks)."""
+    from freefall.audio.utterance import clean_transcript
+
+    cleaned = clean_transcript(text or "")
+    if not cleaned:
+        return False
+    if _CODE_OR_SHEET_CONTEXT_RE.search(cleaned):
+        return False
+    return bool(_CALC_COMPUTE_GOAL_RE.search(cleaned))
+
+
+def looks_like_calculator_word_function_type(text: str | None) -> bool:
+    """Return True when `type` text contains alphabetic math function names (e.g. `sqrt(2)`)
+    that desktop calculators interpret as individual single-letter scientific hotkeys."""
+    cleaned = (text or "").strip()
+    if not cleaned or cleaned.startswith("="):
+        return False
+    return bool(_CALC_WORD_FUNC_RE.search(cleaned))

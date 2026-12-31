@@ -29,8 +29,10 @@ from freefall.stardive.focus_policy import (
     describe_crop_region_zh,
     format_ax_focus_note,
     is_analysis_or_meta_query,
+    is_calculator_compute_goal,
     is_user_meta_complaint_to_ai,
     looks_like_ai_meta_reply,
+    looks_like_calculator_word_function_type,
     looks_like_email_body_text,
     should_block_type_in_recipient_field,
 )
@@ -1408,3 +1410,336 @@ def test_native_vad_transcript_enforces_readonly_and_blocks_slow_brain_bug_auto_
             assert any("交互逻辑本身就有明显bug" in ans for ans in c2.answers)
 
     asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# 11. Compact-window L1 sticky ROI re-framing, calculator type guard & thrash recovery
+# ---------------------------------------------------------------------------
+
+
+def test_compact_window_l1_sticky_roi_reframes_when_window_expands(monkeypatch):
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    class _ExpandingCompactWindowWS:
+        def __init__(self, holder: list[Session | None]) -> None:
+            self.holder = holder
+            self.requests: list[dict] = []
+            self.expanded = False
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            s = self.holder[0]
+            assert s is not None
+            loop = asyncio.get_running_loop()
+            mtype = msg.get("type")
+            if mtype == "frame.request":
+                req = dict(msg.get("data") or {})
+                self.requests.append(req)
+                reg = req.get("region")
+                # Simulate client Capture.swift / frame.rs deterministic window-snap:
+                # Only >= 450x450 requests trigger window-snap; smaller requests freeze at requested box!
+                if isinstance(reg, list) and len(reg) == 4:
+                    if reg[2] >= 450 and reg[3] >= 450:
+                        crop = [180.0, 190.0, 560.0, 360.0] if self.expanded else [350.0, 200.0, 330.0, 326.0]
+                    else:
+                        crop = [float(v) for v in reg]
+                else:
+                    crop = None
+                size = (992, 640) if crop is not None else (1376, 896)
+                nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                ts = s.clock.now() + 0.01
+                meta: dict = {
+                    "seq": nseq,
+                    "width": size[0],
+                    "height": size[1],
+                    "display": 1,
+                    "scale": 2,
+                    "captured": ts,
+                }
+                if crop is not None:
+                    meta["crop_region"] = crop
+                loop.call_soon(s.media, HEADER.pack(1, ts, nseq) + _solid_frame((40, 48, 56), size=size))
+                loop.call_soon(
+                    lambda m=meta, t=ts: asyncio.create_task(
+                        s.receive(
+                            json.dumps(
+                                {"type": "media.frame.meta", "id": f"m_{m['seq']}", "session": s.id, "ts": t, "data": m}
+                            )
+                        )
+                    )
+                )
+            elif mtype == "computer.commands":
+                for item in msg["data"]["cmds"]:
+                    if "press cmd+2" in item["line"]:
+                        self.expanded = True
+                    ack = {
+                        "type": "computer.command.results",
+                        "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True, "via": "cg"}]},
+                    }
+                    loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(json.dumps(a))))
+                    nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                    ts = s.clock.now() + 0.02
+                    meta = {
+                        "seq": nseq,
+                        "width": 1024,
+                        "height": 640,
+                        "display": 1,
+                        "scale": 2,
+                        "captured": ts,
+                        "diff_tiles": [[300, 120, 45, 24, 18]],
+                        "diff_tile_overflow": False,
+                    }
+                    loop.call_soon(s.media, HEADER.pack(1, ts, nseq) + _solid_frame((42, 50, 58)))
+                    loop.call_soon(
+                        lambda m=meta, t=ts: asyncio.create_task(
+                            s.receive(
+                                json.dumps(
+                                    {
+                                        "type": "media.frame.meta",
+                                        "id": f"m_{m['seq']}",
+                                        "session": s.id,
+                                        "ts": t,
+                                        "data": m,
+                                    }
+                                )
+                            )
+                        )
+                    )
+
+    async def run():
+        holder: list[Session | None] = [None]
+        ws = _ExpandingCompactWindowWS(holder)
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.platform = "macos"
+        s.capture_mode = "screen"
+        s.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s.displays = {1: {"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}}
+        adapter = _ScriptedRealtimeAdapter(
+            [
+                "click 500 360\n",  # step 0 (cruise): triggers L1 window-snap -> compact [350, 200, 330, 326]
+                "key cmd+2\n",  # step 1 (L1 compact): expands window horizontally to Scientific mode!
+                "done 已展开科学计算器并看到完整窗口\n",  # step 2: MUST receive expanded [180, 190, 560, 360]!
+            ]
+        )
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s.live = agent
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((40, 48, 56)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await agent._run_utterance(None, "切到科学模式", text_input=True)
+        await agent.close()
+        return ws, adapter
+
+    ws, adapter = asyncio.run(run())
+    assert len(ws.requests) == 2
+    assert ws.requests[0]["region"][2:] == [500, 500]
+    # Sticky refresh on a compact L1 window MUST re-issue a 500x500 window-snap instead of freezing 330x326!
+    assert ws.requests[1]["region"][2:] == [500, 500]
+    assert adapter.crop_regions[1] == (350.0, 200.0, 330.0, 326.0)
+    assert adapter.crop_regions[2] == (180.0, 190.0, 560.0, 360.0)
+
+
+def test_calculator_word_function_type_guard_and_on_demand_guidance(monkeypatch):
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    assert is_calculator_compute_goal("打开计算器计算二倍根号2等于多少") is True
+    assert is_calculator_compute_goal("用科学计算器算 sin 30 度") is True
+    assert is_calculator_compute_goal("在终端用 Python 计算 sqrt(2)") is False
+    assert is_calculator_compute_goal("在 Excel 表格里输入 SQRT 公式") is False
+
+    assert looks_like_calculator_word_function_type("2*sqrt(2)=") is True
+    assert looks_like_calculator_word_function_type("sqrt(2)") is True
+    assert looks_like_calculator_word_function_type("sin(30)") is True
+    assert looks_like_calculator_word_function_type("=SQRT(2)") is False
+    assert looks_like_calculator_word_function_type("2*2^0.5=") is False
+    assert looks_like_calculator_word_function_type("123+456=") is False
+
+    # Trace sanitizer must allow the new guard receipt.
+    line = format_agent_trace(
+        agent="stardive",
+        sid="ab12cd34",
+        ev="step",
+        verbs=["type"],
+        ctrl="observe",
+        rcpt=["calc_word_func_in_type"],
+    )
+    assert sanitize_agent_trace_line(line) is not None
+
+    class _RecordCalcWS:
+        def __init__(self, holder: list[Session | None]) -> None:
+            self.holder = holder
+            self.cmds: list[str] = []
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            s = self.holder[0]
+            if msg.get("type") == "computer.commands" and s is not None:
+                loop = asyncio.get_running_loop()
+                for item in msg["data"]["cmds"]:
+                    self.cmds.append(item["line"])
+                    ack = {
+                        "type": "computer.command.results",
+                        "data": {
+                            "results": [
+                                {
+                                    "cmd_id": item["cmd_id"],
+                                    "ok": True,
+                                    "via": "hid-events",
+                                    "observed": {"via": "hid-events", "ax_result": "insertion_verified"},
+                                }
+                            ]
+                        },
+                    }
+                    loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(json.dumps(a))))
+
+    async def run():
+        holder: list[Session | None] = [None]
+        ws = _RecordCalcWS(holder)
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.platform = "macos"
+        s.capture_mode = "screen"
+        adapter = _ScriptedRealtimeAdapter(
+            [
+                "type 2*sqrt(2)=\n",  # MUST be intercepted before hitting Calculator!
+                "type 2*2^0.5=\n",  # Valid numeric/operator expression passes cleanly.
+                "done 计算结果为 2.828427\n",
+            ]
+        )
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s.live = agent
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((30, 35, 42)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await agent._run_utterance(None, "打开计算器计算二倍根号2等于多少", text_input=True)
+        await agent.close()
+        return ws, adapter
+
+    ws, adapter = asyncio.run(run())
+    assert any("[计算器操作要点：" in t and "key cmd+2" in t and "key option+v" in t for t in adapter.texts)
+    assert any("防误输拦截：桌面计算器不支持直接键入英文函数名" in t for t in adapter.texts)
+    assert len(ws.cmds) == 1
+    assert "sqrt" not in ws.cmds[0]
+    assert "2*2^0.5=" in ws.cmds[0]
+
+
+def test_task_progress_localized_click_thrash_warns_at_8_and_halts_before_24():
+    prog = TaskProgress(stall_limit=5.0)
+    base_img = Image.new("RGB", (1024, 640), (48, 52, 60))
+    base_jpeg = _jpeg_bytes(base_img)
+    base_luma = bytes([52] * 1024)
+    prog.seed_initial_state(base_jpeg, frame_luma=base_luma, page_key=("Calculator", ""))
+
+    # Simulate distinct button clicks across a compact keypad: each click updates only a small
+    # display patch (distinct fine_hash per step, <8% full-screen luma change -> small_local_change).
+    verdicts = []
+    prev_jpeg = base_jpeg
+    prev_luma = base_luma
+    for i in range(1, 19):
+        step_img = base_img.copy()
+        ImageDraw.Draw(step_img).rectangle([420, 120, 444 + i * 2, 144], fill=(220, 220, (120 + i * 7) % 255))
+        after_jpeg = _jpeg_bytes(step_img)
+        after_luma = bytearray(base_luma)
+        after_luma[100 + i] = 180
+        after_luma_bytes = bytes(after_luma)
+        v = prog.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_check_new_frame"],
+            action_signatures=[f"click@{10 + i * 2},{20 + (i % 4) * 3}"],
+            before_jpeg=prev_jpeg,
+            after_jpeg=after_jpeg,
+            before_luma=prev_luma,
+            after_luma=after_luma_bytes,
+            page_key=("Calculator", ""),
+            verified_pixel_change=True,
+            click_points=[(200 + i * 35, 300 + (i % 4) * 45)],
+            click_frame_size=(1024, 640),
+        )
+        verdicts.append(v)
+        prev_jpeg = after_jpeg
+        prev_luma = after_luma_bytes
+        if v.should_halt:
+            break
+
+    # Steps 1..7 stay clean (no premature stall on normal multi-button input).
+    assert all(not v.should_halt and v.stall_score == 0.0 for v in verdicts[:7])
+    # Step 8 triggers 1-shot Watchdog reflection without halting yet.
+    assert verdicts[7].should_halt is False
+    hint = prog.next_hint(prev_jpeg)
+    assert "已在当前局部面板连续点击多步仍未完成目标" in hint
+    assert "key escape" in hint
+    # Continuing to click blindly halts cleanly well before 24 steps!
+    assert verdicts[-1].should_halt is True
+    assert verdicts[-1].halt_reason == "localized_click_thrash"
+    assert len(verdicts) < 20
+    assert "在局部控件区连续点击多步仍未达成目标" in prog.limit_message("stall:localized_click_thrash", action_steps=17)
+
+    # Switching apps (`open`) resets localized click counter cleanly.
+    prog2 = TaskProgress(stall_limit=5.0)
+    prog2.seed_initial_state(base_jpeg, frame_luma=base_luma, page_key=("Calculator", ""))
+    prev_jpeg2 = base_jpeg
+    prev_luma2 = base_luma
+    for i in range(6):
+        step_img = base_img.copy()
+        ImageDraw.Draw(step_img).rectangle([420, 120, 444 + i * 2, 144], fill=(210, 210, (100 + i * 11) % 255))
+        after_jpeg = _jpeg_bytes(step_img)
+        after_luma = bytearray(base_luma)
+        after_luma[200 + i] = 190
+        after_luma_bytes = bytes(after_luma)
+        prog2.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_check_new_frame"],
+            action_signatures=[f"click@{10 + i * 3},30"],
+            before_jpeg=prev_jpeg2,
+            after_jpeg=after_jpeg,
+            before_luma=prev_luma2,
+            after_luma=after_luma_bytes,
+            page_key=("Calculator", ""),
+            verified_pixel_change=True,
+            click_points=[(200 + i * 40, 400)],
+            click_frame_size=(1024, 640),
+        )
+        prev_jpeg2 = after_jpeg
+        prev_luma2 = after_luma_bytes
+    assert prog2.consecutive_localized_clicks == 6
+    prog2.evaluate_step(
+        verbs=["open"],
+        receipts=["open->dispatched_check_new_frame"],
+        action_signatures=["open:notes"],
+        before_jpeg=prev_jpeg2,
+        after_jpeg=prev_jpeg2,
+        before_luma=prev_luma2,
+        after_luma=prev_luma2,
+        page_key=("Notes", ""),
+        verified_pixel_change=True,
+    )
+    assert prog2.consecutive_localized_clicks == 0
