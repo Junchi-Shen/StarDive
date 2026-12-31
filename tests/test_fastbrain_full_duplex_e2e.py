@@ -97,7 +97,21 @@ async def live(monkeypatch, peers, lock=None, client=None, *, record_replay=Fals
 
 
 def test_idle_noise_speech_and_warm_tail(monkeypatch):
+    from freefall.stardive import lazy_transport
+
     async def run():
+        # Advance only the transport's idle wait. Moving the whole event loop
+        # forward 31 s also consumes the surrounding 40 s test deadline.
+        expires = asyncio.Event()
+        idle_delays = {}
+
+        async def wait_for_idle(delay):
+            idle_delays[asyncio.current_task()] = delay
+            await expires.wait()
+
+        transport_asyncio = SimpleNamespace(**vars(asyncio))
+        transport_asyncio.sleep = wait_for_idle
+        monkeypatch.setattr(lazy_transport, "asyncio", transport_asyncio)
         peer = _Peer([_Turn("click 500 500", "打开文件"), _Turn("ask 继续吗")])
         async with live(monkeypatch, [peer]) as (a, client, mic, dial):
             assert a.speaker_lock.state.status == "disabled"
@@ -128,12 +142,11 @@ def test_idle_noise_speech_and_warm_tail(monkeypatch):
             session_upd = next(e["session"] for e in peer.sent if e["type"] == "session.update")
             assert "input_audio_transcription" not in session_upd
             assert client.answers == ["继续吗"]
-            loop = asyncio.get_running_loop()
-            clock = loop.time
-            await asyncio.sleep(0)
-            with monkeypatch.context() as patch:
-                patch.setattr(loop, "time", lambda: clock() + 31)
-                await until(lambda: peer.closed)
+            await until(lambda: a.duplex.transport._idle in idle_delays)
+            assert idle_delays[a.duplex.transport._idle] == 30
+            assert not peer.closed and a.adapter._ws is not None
+            expires.set()
+            await until(lambda: peer.closed)
             assert a.adapter._ws is None
 
     asyncio.run(run())
