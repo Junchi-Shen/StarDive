@@ -6150,6 +6150,7 @@ class QwenDirectLiveAgent:
                 calc_note = ""
                 if (
                     not calc_guidance_injected
+                    and step_native_turn is None
                     and not audio_only_confirm_step
                     and self.s.mode in ("drive", "background")
                     and not readonly_intent
@@ -6158,15 +6159,17 @@ class QwenDirectLiveAgent:
                     calc_guidance_injected = True
                     calc_note = (
                         "[计算器操作要点：切科学模式优先用快捷键（macOS 用 key cmd+2，Windows 用 key alt+2）；"
+                        "数字与四则运算符优先直接用键盘输入（如 type 3、type *、key enter），少点密集小键盘按键；"
                         "密集小按键（如 ²√x 与 ³√x/x²）看不清先用 inspect X Y W H 放大再点；"
                         "严禁向计算器 type 英文函数名（如 sqrt/sin/cos，会误触单键快捷键打出乱码；macOS 平方根快捷键可用 key option+v）；"
-                        "复合算式拆成单步核验（例如算 2×√2 先单独算 √2 确认主显示区为 1.4142...，再乘 2 按 = 确认 2.8284...）；"
+                        "复合算式拆成单步核验（例如算 3×√3 先单独算 √3 确认主显示区为 1.732...，再乘 3 按 = 确认 5.196...）；"
                         "一旦显示区出现错式或乱码，立刻按 key escape 或点 AC/C 清空重算，严禁在错式上继续盲点；"
                         "done 前核对主显示区数值与心算估算一致。]"
                     )
                 schedule_note = ""
                 if (
                     not schedule_guidance_injected
+                    and step_native_turn is None
                     and not audio_only_confirm_step
                     and self.s.mode in ("drive", "background")
                     and not readonly_intent
@@ -6213,6 +6216,7 @@ class QwenDirectLiveAgent:
                         or step_review
                         or step_crop_active
                         or bool(crop_hint)
+                        or (bool(focus_note) and pending_pcm is None)
                         or bool(calc_note)
                         or bool(schedule_note)
                     )

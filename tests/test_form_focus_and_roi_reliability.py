@@ -2304,3 +2304,183 @@ def test_semantic_field_ids_and_mid_turn_pre_click_type_and_zero_pixel_focus_tra
     assert any("尚未真正点击" in t for t in adapter.texts)
     # Step 4 click moved AX focus to AXWebArea despite 0 pixel diff -> must NOT emit "画面零变化" warning!
     assert all("画面零变化" not in t for t in adapter.texts)
+
+
+def test_native_vad_voice_delivers_calc_and_schedule_guidance_on_step1_and_cruise_focus_note(monkeypatch):
+    """Regression for 3√3 / calendar / mail voice traces:
+    1. `is_calculator_compute_goal` matches unicode radical symbols (`√`, `∛`).
+    2. `step_native_turn` on idx==0 consumes `iter_deltas()` without calling `stream_turn()`,
+       so `calc_note` and `schedule_note` must NOT burn their one-shot flags on idx==0;
+       they must be delivered on idx==1 when `stream_turn()` actually transmits `user_text`.
+    3. Non-ROI cruise steps (`pending_pcm is None`) must still carry `focus_note` in `step_text`.
+    """
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    assert is_calculator_compute_goal("3√3") is True
+    assert is_calculator_compute_goal("算一下3√3") is True
+    assert is_calculator_compute_goal("帮我计算 ∛27") is True
+    assert is_calculator_compute_goal("在终端用 Python 算 √3") is False
+
+    class _AckAndFrameWS:
+        def __init__(
+            self,
+            holder: list[Session | None],
+            *,
+            app_after_open: str,
+            focus_after_open: dict | None = None,
+        ) -> None:
+            self.holder = holder
+            self.app_after_open = app_after_open
+            self.focus_after_open = focus_after_open
+            self.cmds: list[str] = []
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            s = self.holder[0]
+            if msg.get("type") == "computer.commands" and s is not None:
+                loop = asyncio.get_running_loop()
+                for item in msg["data"]["cmds"]:
+                    self.cmds.append(item["line"])
+                    s.state["frontmost_app"] = self.app_after_open
+                    if self.focus_after_open is not None:
+                        s.state["ax_focus"] = dict(self.focus_after_open)
+                    ack = {
+                        "type": "computer.command.results",
+                        "data": {
+                            "results": [
+                                {
+                                    "cmd_id": item["cmd_id"],
+                                    "ok": True,
+                                    "via": "workspace",
+                                    "observed": {
+                                        "via": "workspace",
+                                        "open": "app",
+                                        "opened_app": self.app_after_open,
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                    loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(json.dumps(a))))
+
+                    async def _push_frame() -> None:
+                        await asyncio.sleep(0.01)
+                        nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                        ts = s.clock.now()
+                        s.media(HEADER.pack(1, ts, nseq) + _solid_frame((60 + nseq * 15, 70, 80)))
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "media.frame.meta",
+                                    "id": f"m_{nseq}",
+                                    "session": s.id,
+                                    "ts": ts,
+                                    "data": {
+                                        "seq": nseq,
+                                        "width": 1024,
+                                        "height": 640,
+                                        "display": 1,
+                                        "scale": 2,
+                                        "captured": ts,
+                                    },
+                                }
+                            )
+                        )
+
+                    loop.create_task(_push_frame())
+
+    async def run_native_voice_case(
+        *,
+        transcript: str,
+        step0_output: str,
+        step1_output: str,
+        app_after_open: str,
+        focus_after_open: dict | None = None,
+    ) -> list[str]:
+        holder: list[Session | None] = [None]
+        ws = _AckAndFrameWS(holder, app_after_open=app_after_open, focus_after_open=focus_after_open)
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.platform = "macos"
+        s.capture_mode = "screen"
+        s.capabilities.add("input.open_app")
+        s.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        s.state = {"frontmost_app": "Desktop", "ax_focus": None}
+        adapter = _ScriptedRealtimeAdapter([step1_output])
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s.live = agent
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((25, 30, 35)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        raw_frames = s.ring.latest(1)
+        assert raw_frames
+        raw_frame0 = raw_frames[0]
+        cancel_ev = asyncio.Event()
+
+        class _FakeNativeVoiceTurn:
+            raw_frame = raw_frame0
+            scaled_frame = None
+            cancel_event = cancel_ev
+            voiced_ms = 900
+            uploaded_frames = ()
+            frame_discarded = False
+            session_ws = None
+
+            def __init__(self) -> None:
+                self.transcript = transcript
+                self.transcript_partial = ""
+
+            def stop_tx(self) -> None:
+                return None
+
+            def has_discarded_frame(self) -> bool:
+                return False
+
+            async def iter_deltas(self, **kwargs):
+                yield step0_output
+
+        await agent._run_utterance(None, "", text_input=False, native_vad_turn=_FakeNativeVoiceTurn())
+        await agent.close()
+        return adapter.texts
+
+    calc_texts = asyncio.run(
+        run_native_voice_case(
+            transcript="算一下3√3",
+            step0_output="open Calculator\n",
+            step1_output="done 5.196\n",
+            app_after_open="Calculator",
+        )
+    )
+    assert len(calc_texts) == 1
+    assert "计算器操作要点" in calc_texts[0]
+    assert "优先直接用键盘输入" in calc_texts[0]
+    assert "key option+v" in calc_texts[0]
+
+    sched_texts = asyncio.run(
+        run_native_voice_case(
+            transcript="明天3点到4点产品复盘会提前15分钟提醒",
+            step0_output="open Calendar\n",
+            step1_output="done 已安排日程\n",
+            app_after_open="Calendar",
+            focus_after_open={"role": "AXTextField", "title": "收件人"},
+        )
+    )
+    assert len(sched_texts) == 1
+    assert "日程与日期/时间选择器要点" in sched_texts[0]
+    # Cruise frame (non-ROI) also carries focus_note on wire.
+    assert "当前焦点控件" in sched_texts[0]
+    assert "仍在收件人/地址栏内" in sched_texts[0]

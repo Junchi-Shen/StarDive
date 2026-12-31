@@ -472,6 +472,7 @@ def is_analysis_or_meta_query(text: str | None) -> bool:
 
 _CALC_COMPUTE_GOAL_RE = re.compile(
     r"(?:计算器|科学计算|根号|平方根|立方根|开方|开根号|三角函数|正弦|余弦|正切|对数|次方|幂运算|阶乘|"
+    r"[√∛∜]|"
     r"\b(?:calculator|scientific\s+mode|sqrt|square\s+root|cube\s+root|factorial)\b)",
     re.I,
 )
