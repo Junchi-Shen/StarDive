@@ -691,9 +691,16 @@ class TaskProgress:
                 "skipped_roi_mutated",
                 "done_needs_hires_verify",
                 "focus_in_recipient_field",
+                "focus_in_subject_field",
                 "no_change_done_retry",
+                "pre_click_not_executed",
+                "roi_coord_frame_mismatch",
                 "own_floating_window",
                 "overlay_draw_in_canvas_task",
+                "ai_meta_text_in_type",
+                "user_utterance_echo_in_type",
+                "calc_word_func_in_type",
+                "hollow_done_retry",
             ):
                 return True
             if status.startswith("skipped_roi_mutated("):

@@ -508,3 +508,174 @@ def looks_like_calculator_word_function_type(text: str | None) -> bool:
     if not cleaned or cleaned.startswith("="):
         return False
     return bool(_CALC_WORD_FUNC_RE.search(cleaned))
+
+
+# ---------------------------------------------------------------------------
+# Hollow-promise / fake-deliverable `done` detection (cross-platform)
+# ---------------------------------------------------------------------------
+
+_HOLLOW_PROMISE_DONE_RE = re.compile(
+    r"(?:^(?:好的|明白|收到|没问题|当然|可以|行|没问题[，,]?\s*好的)[，,。！!~\s]*"
+    r"(?:我)?(?:这就|马上|立刻|立即|现在就?|接下来|稍后|正在|先)"
+    r"(?:帮您|帮你|为您|为你|去|来|开始)?(?:制定|规划|安排|查询|搜索|打开|查找|处理|准备|制作|整理|写|查|做|操作|切换|点击?|输入|收集|搜集|核对|审核)|"
+    r"^(?:我)?(?:这就|马上|立刻|立即|正在|先)(?:帮您|帮你|为您|为你)(?:制定|规划|安排|查询|搜索|打开|查找|处理|准备|制作|整理|写|查|收集|搜集|核对|审核)|"
+    r"(?:请稍等|请稍候|稍等一下|稍等片刻|正在为您(?:生成|规划|查询|整理|处理|制定|搜索|查找))|"
+    r"\b(?:i(?:'ll|\s+will)\s+(?:now\s+)?(?:plan|create|make|search|find|open|check|draft|write|prepare|organize)|"
+    r"let\s+me\s+(?:plan|create|make|search|find|open|check|draft|write|prepare)|"
+    r"working\s+on\s+it|please\s+wait(?:\s+a\s+moment)?)\b)",
+    re.I,
+)
+
+_HOLLOW_DELIVERABLE_DONE_RE = re.compile(
+    r"(?:(?:已经|已)(?:成功)?(?:为您|为你|帮您|帮你)(?:制定|规划|设计|拟定|编写|撰写|起草|生成|整理|汇总|搜集|收集)(?:了|好|完成|完毕)?|"
+    r"\b(?:i\s+have\s+(?:already\s+)?(?:planned|created|drafted|prepared|compiled|generated)\s+(?:your|the)\s+"
+    r"(?:itinerary|plan|schedule|guide|report|summary|proposal))\b)",
+    re.I,
+)
+_DONE_NEGATIVE_OR_REFUSAL_RE = re.compile(
+    r"(?:无法|不能|失败|找不到|未找到|没有找到|取消|拒绝|暂不支持|不支持|需要您|请您|请问|\b(?:cannot|can't|unable|failed|not\s+found)\b)",
+    re.I,
+)
+
+
+def looks_like_hollow_promise_done(text: str | None) -> bool:
+    """Return True when a short `done` reply merely promises future/in-progress work instead of acting or delivering."""
+    cleaned = (text or "").strip()
+    if not cleaned or len(cleaned) > 120:
+        return False
+    if "\n" in cleaned and len(cleaned) > 60:
+        return False
+    return bool(_HOLLOW_PROMISE_DONE_RE.search(cleaned))
+
+
+def looks_like_hollow_deliverable_done(text: str | None) -> bool:
+    """Return True when a short single-paragraph `done` reply claims a deliverable was created without providing it."""
+    cleaned = (text or "").strip()
+    if not cleaned or len(cleaned) >= 80 or "\n" in cleaned:
+        return False
+    if _DONE_NEGATIVE_OR_REFUSAL_RE.search(cleaned):
+        return False
+    return bool(_HOLLOW_DELIVERABLE_DONE_RE.search(cleaned))
+
+
+# ---------------------------------------------------------------------------
+# User utterance echo-in-type guard & info-gathering query classifier
+# ---------------------------------------------------------------------------
+
+_EXPLICIT_LITERAL_INPUT_GOAL_RE = re.compile(
+    r"(?:把(?:这句|这段|下面|以下|刚才这句|这句话|这段话)(?:话|内容|文字)?(?:发给|发送给|输入|打[进到]|写[进入到]|回复)|"
+    r"(?:输入|打[进到]|写[进入到])(?:下面|以下|这句|这段|原文)|"
+    r"(?:发给|发送给|回复(?:他|她|对方)|跟(?:他|她)说|告诉(?:他|她)|转告(?:他|她)?)\s*[:：\"“「']|"
+    r"\b(?:type\s+(?:this|the\s+following)\s+verbatim|send\s+(?:him|her|them)\s+['\"“]|literal(?:ly)?\s+type)\b)",
+    re.I,
+)
+_USER_CORRECTION_TO_AI_RE = re.compile(
+    r"(?:(?:不是的?|不对|错了)[，,、\s]*(?:我)?(?:让你|叫你|要你|是让你|说了|说的是)|"
+    r"(?:我)?(?:没让你|不是让你|让你|叫你)(?:整理|搜集|收集|查|找|发|写|做|画|算|点|开)|"
+    r"你现在(?:给我|帮我|替我)(?:搜集|收集|整理|查|找|重新|改|写|做)|"
+    r"\b(?:no,?\s+i\s+(?:asked|told)\s+you\s+to|i\s+didn'?t\s+ask\s+you\s+to)\b)",
+    re.I,
+)
+_USER_QUESTION_ABOUT_AI_OUTPUT_RE = re.compile(
+    r"(?:为什么你(?:的|刚才|刚刚|这里|给的|列的|找的|写的)?|"
+    r"你怎么(?:只|没有|没|把|又|不)|"
+    r"你(?:刚才|刚刚)(?:给|列|找|写|搜|查|发)的.{0,12}(?:不对|错了|少了|漏了|只有|没有|怎么|为什么)|"
+    r"\bwhy\s+(?:did|do|does|are)\s+you(?:r)?\b)",
+    re.I,
+)
+_USER_COMMAND_SHELL_RE = re.compile(
+    r"^(?:请|麻烦|那|现在|再)?(?:你(?:现在)?)?(?:帮我|给我|替我|为我)\s*"
+    r"(?:找(?:一下|一找)?|查(?:一下|一查|找)?|搜(?:一下|集|索)?|收集|整理|汇总|总结|梳理|盘点|列举|统计|调研|分析|制定|规划)|"
+    r"^(?:please\s+)?(?:help\s+me\s+)?(?:find|search\s+for|collect|gather|compile|summarize|plan)\s+",
+    re.I,
+)
+_INFO_GATHERING_QUERY_RE = re.compile(
+    r"(?:搜集|收集|检索|盘点|列举|查找|找一下|查一下|搜一下|"
+    r"(?:整理|汇总|梳理).{0,16}(?:新闻|资讯|动态|榜单|排行|电影|综艺|事件|资料|信息)|"
+    r"(?:最新|今年|\d{2,4}年(?:全年)?).{0,12}(?:新闻|资讯|动态|榜单|排行|热点)|"
+    r"\b(?:gather|collect|compile|research|roundup)\s+(?:all\s+)?(?:news|info|information|rankings|list)\b)",
+    re.I,
+)
+
+
+def is_explicit_literal_or_delegated_body(typed_text: str | None, goal_text: str | None) -> bool:
+    """Return True ONLY when `goal_text` explicitly asks to type/send literal body text
+    and `typed_text` is the payload rather than the surrounding command shell."""
+    typed = (typed_text or "").strip()
+    goal = (goal_text or "").strip()
+    if not typed or not goal:
+        return False
+    if not _EXPLICIT_LITERAL_INPUT_GOAL_RE.search(goal):
+        return False
+    # Never treat the entire command wrapper itself as an explicit literal body.
+    if _USER_COMMAND_SHELL_RE.search(typed) or _USER_CORRECTION_TO_AI_RE.search(typed):
+        return False
+    return True
+
+
+def should_block_user_utterance_echo_in_type(
+    typed_text: str | None,
+    *,
+    goal_text: str = "",
+    focus_kind: str = "unknown",
+) -> bool:
+    """Block verbatim typing of assistant-directed questions, corrections, or command shells
+    into external chat/editor fields (content & control semantics only, never by app name)."""
+    typed = (typed_text or "").strip()
+    if not typed or len(typed) < 5:
+        return False
+    if is_explicit_literal_or_delegated_body(typed, goal_text):
+        return False
+    # Corrections and questions aimed at StarDive's own behavior never belong in any external input.
+    if _USER_CORRECTION_TO_AI_RE.search(typed) or _USER_QUESTION_ABOUT_AI_OUTPUT_RE.search(typed):
+        return True
+    # Imperative assistant-command shells (e.g. "给我找一下26年全年中美新闻") should never be
+    # typed into chat/editor fields; in an explicit search box, only block if it copies the raw goal verbatim.
+    if _USER_COMMAND_SHELL_RE.search(typed):
+        if focus_kind != "search":
+            return True
+        norm_typed = re.sub(r"[\s，。！？,!?]+", "", typed).lower()
+        norm_goal = re.sub(r"[\s，。！？,!?]+", "", goal_text or "").lower()
+        if norm_goal and len(norm_typed) >= 8 and (norm_typed == norm_goal or norm_typed in norm_goal):
+            return True
+    return False
+
+
+def is_info_gathering_or_ai_followup_query(text: str | None) -> bool:
+    """Return True when a request asks to gather/compile news/info or questions the assistant's prior output."""
+    from freefall.audio.utterance import clean_transcript
+
+    cleaned = clean_transcript(text or "")
+    if not cleaned:
+        return False
+    return bool(
+        _INFO_GATHERING_QUERY_RE.search(cleaned)
+        or _USER_QUESTION_ABOUT_AI_OUTPUT_RE.search(cleaned)
+        or _USER_CORRECTION_TO_AI_RE.search(cleaned)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Multi-attachment document / invoice / approval review semantics
+# ---------------------------------------------------------------------------
+
+_DOC_AUDIT_OBJECT_RE = re.compile(
+    r"(?:发票|报销|审批(?:单|流)?|单据|票据|收据|凭证|对账单|账单|报销单|费用明细|"
+    r"\b(?:invoice|invoices|receipt|receipts|reimbursement|expense\s+report|approval\s+form|voucher)\b)",
+    re.I,
+)
+_DOC_AUDIT_ACTION_RE = re.compile(
+    r"(?:看(?:一下|看)?|审核|核对|核验|查验|审查|检查|比对|对比|汇总|核算|算一下|金额|总额|对不对|有无问题|有没有问题|"
+    r"\b(?:check|verify|audit|review|inspect|compare|amount|total|reconcile)\b)",
+    re.I,
+)
+
+
+def is_document_audit_or_review_goal(text: str | None) -> bool:
+    """Return True when the user asks to inspect, verify, or audit multi-attachment documents/invoices/approvals."""
+    from freefall.audio.utterance import clean_transcript
+
+    cleaned = clean_transcript(text or "")
+    if not cleaned:
+        return False
+    return bool(_DOC_AUDIT_OBJECT_RE.search(cleaned) and _DOC_AUDIT_ACTION_RE.search(cleaned))
