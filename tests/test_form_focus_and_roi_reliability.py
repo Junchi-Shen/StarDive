@@ -1743,3 +1743,397 @@ def test_task_progress_localized_click_thrash_warns_at_8_and_halts_before_24():
         verified_pixel_change=True,
     )
     assert prog2.consecutive_localized_clicks == 0
+
+
+# ---------------------------------------------------------------------------
+# 10. Pre-click premature type guard, subject long-body guard, tab no-change
+#     hint, pre-draw high-res inspect, and segmented time-picker guidance
+# ---------------------------------------------------------------------------
+
+
+def test_focus_policy_recipient_goal_intent_and_subject_long_body_guard():
+    from freefall.stardive.focus_policy import (
+        is_schedule_or_time_picker_goal,
+        should_block_type_in_recipient_field,
+        should_block_type_in_subject_field,
+    )
+
+    # Cross-turn follow-up ("主题和正文都是新年快乐") must block even short non-email text in recipient field.
+    assert should_block_type_in_recipient_field(
+        "新年快乐",
+        prior_recipient_selected=False,
+        goal_text="主题和正文都是新年快乐",
+    )
+    # Still permits real email addresses and explicit recipient additions.
+    assert not should_block_type_in_recipient_field(
+        "linqinghe@example.com",
+        prior_recipient_selected=False,
+        goal_text="收件人 linqinghe@example.com，主题新年快乐",
+    )
+    assert not should_block_type_in_recipient_field(
+        "林清河",
+        prior_recipient_selected=False,
+        goal_text="给林清河发邮件",
+    )
+
+    # Single-line subject field allows short subjects, blocks long multi-sentence body prose
+    # and body-only goals.
+    assert not should_block_type_in_subject_field("新年快乐", goal_text="主题和正文都是新年快乐")
+    assert not should_block_type_in_subject_field("Q4 架构复盘纪要", goal_text="主题写 Q4 架构复盘纪要")
+    long_greeting = (
+        "亲爱的朋友，值此新春佳节之际，祝愿您在新的一年里身体健康、阖家幸福、事业蒸蒸日上、"
+        "万事如意，愿每一天都充满阳光与喜悦，期待来年继续携手同行，共创精彩新篇章！"
+    )
+    assert should_block_type_in_subject_field(long_greeting, goal_text="发送200字新年祝词")
+    assert should_block_type_in_subject_field("祝您新春快乐，万事顺遂！", goal_text="正文写一段祝福语")
+
+    # Schedule / time-picker goal semantics.
+    assert is_schedule_or_time_picker_goal("新建明天3点到4点的日程，产品复盘会，提前15分钟提醒")
+    assert is_schedule_or_time_picker_goal("Schedule a 3pm-4pm review meeting tomorrow with 15 min reminder")
+    assert not is_schedule_or_time_picker_goal("打开微信给林清河发个你好")
+
+
+def test_tab_no_visual_change_hint_and_draw_box_clamping():
+    from freefall.agent_trace import normalize_receipt
+    from freefall.live.qwen_direct import (
+        _is_roi_fullscreen_coord_echo,
+        _no_visual_change_hint,
+        _pre_draw_inspect_plan,
+    )
+    from freefall.stardive.dsl import ActionCommand, parse_dsl_line
+
+    tab_hint = _no_visual_change_hint(ActionCommand("key", {"combo": "tab"}, raw="key tab"))
+    assert "禁止继续反复按 tab" in tab_hint
+    assert "鼠标点击" in tab_hint
+    shift_tab_hint = _no_visual_change_hint(ActionCommand("key", {"combo": "shift+tab"}, raw="key shift+tab"))
+    assert "shift+tab" in shift_tab_hint
+
+    # Wide table-row draw_box normalizes corner format and clamps overflow past 1000.
+    row_box = parse_dsl_line("draw_box 95 630 885 675 G783")
+    assert row_box is not None and row_box.args["x"] == 95 and row_box.args["w"] == 790 and row_box.args["h"] == 45
+    clamped = parse_dsl_line("draw_box 200 300 900 50")
+    assert clamped is not None and clamped.args["x"] == 200 and clamped.args["w"] == 800 and clamped.args["h"] == 50
+
+    # Wide draw_box requests full-screen high-res; compact draw_box requests padded ROI.
+    wide_req, wide_origin = _pre_draw_inspect_plan(row_box, can_roi=True)
+    assert wide_req is None and wide_origin is None
+
+    small_box = parse_dsl_line("draw_box 620 420 90 40 按钮")
+    assert small_box is not None
+    small_req, small_origin = _pre_draw_inspect_plan(small_box, can_roi=True)
+    assert small_req is not None and small_req.exact_region is not None and small_origin == (620, 420)
+    rx, ry, rw, rh = small_req.exact_region
+    assert rx <= 620 and ry <= 420 and rx + rw >= 710 and ry + rh >= 460
+
+    # Echo detector covers draw_box / draw_circle inside an offset ROI.
+    assert _is_roi_fullscreen_coord_echo(
+        ActionCommand("draw_box", {"x": 620, "y": 420, "w": 90, "h": 40}, raw="draw_box 620 420 90 40"),
+        (620, 420),
+        (450.0, 270.0, 420.0, 340.0),
+    )
+    assert normalize_receipt("type->focus_in_subject_field") == "focus_in_subject_field"
+
+
+def test_qwen_direct_pre_click_blocks_premature_type_and_subject_long_body():
+    """After pre_click_roi intercepts a cruise click, skipping straight to `type` while focus is on a
+    non-text/unknown control must be blocked (`pre_click_not_executed`), and typing long body prose while
+    focused in a single-line Subject field must be blocked (`focus_in_subject_field`) and exit ROI."""
+    long_body = (
+        "亲爱的朋友，值此新春佳节之际，祝愿您在新的一年里身体健康、阖家幸福、"
+        "事业蒸蒸日上、万事如意，愿每一天都充满阳光与喜悦！"
+    )
+
+    class _FormWS:
+        def __init__(self, holder: list[Session | None]) -> None:
+            self.holder = holder
+            self.dispatched: list[str] = []
+            self._color_step = 0
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            s = self.holder[0]
+            assert s is not None
+            loop = asyncio.get_running_loop()
+            mtype = msg.get("type")
+            if mtype == "frame.request":
+                req = dict(msg.get("data") or {})
+                reg = req.get("region")
+                self._color_step += 1
+                size = (992, 640) if reg else (1376, 896)
+                img = _solid_frame((40 + self._color_step * 9, 55, 70), size=size)
+                nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                ts = s.clock.now() + 0.01
+                meta: dict = {
+                    "seq": nseq,
+                    "width": size[0],
+                    "height": size[1],
+                    "display": 1,
+                    "scale": 2,
+                    "captured": ts,
+                }
+                if reg:
+                    meta["crop_region"] = [float(v) for v in reg]
+                loop.call_soon(s.media, HEADER.pack(1, ts, nseq) + img)
+                loop.call_soon(
+                    lambda m=meta, t=ts: asyncio.create_task(
+                        s.receive(
+                            json.dumps(
+                                {"type": "media.frame.meta", "id": f"m_{m['seq']}", "session": s.id, "ts": t, "data": m}
+                            )
+                        )
+                    )
+                )
+            elif mtype == "computer.commands":
+                for item in msg["data"]["cmds"]:
+                    line = item["line"]
+                    self.dispatched.append(line)
+                    if line.startswith("click "):
+                        if s.state.get("ax_focus", {}).get("title") == "主题":
+                            s.state["ax_focus"] = {"role": "AXTextArea", "title": "正文"}
+                        else:
+                            s.state["ax_focus"] = {"role": "AXTextField", "title": "主题"}
+                    ack = {
+                        "type": "computer.command.results",
+                        "data": {
+                            "results": [
+                                {
+                                    "cmd_id": item["cmd_id"],
+                                    "ok": True,
+                                    "via": "ax" if line.startswith("type ") else "cg",
+                                    "effect": "verified" if line.startswith("type ") else "dispatched",
+                                }
+                            ]
+                        },
+                    }
+                    loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(json.dumps(a))))
+                    self._color_step += 1
+
+                    async def _push_changed(step_n: int = self._color_step) -> None:
+                        await asyncio.sleep(0.01)
+                        nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                        ts = s.clock.now()
+                        img = _solid_frame((60 + step_n * 11, 90, 120), size=(1024, 640))
+                        s.media(HEADER.pack(1, ts, nseq) + img)
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "media.frame.meta",
+                                    "id": f"m_{nseq}",
+                                    "session": s.id,
+                                    "ts": ts,
+                                    "data": {
+                                        "seq": nseq,
+                                        "width": 1024,
+                                        "height": 640,
+                                        "display": 1,
+                                        "scale": 2,
+                                        "captured": ts,
+                                    },
+                                }
+                            )
+                        )
+
+                    loop.create_task(_push_changed())
+
+    async def run():
+        holder: list[Session | None] = [None]
+        ws = _FormWS(holder)
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        s.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        # Start on a non-text popover button (e.g. Calendar popover before clicking a time/text field).
+        s.state = {
+            "frontmost_app": "Mail",
+            "ax_focus": {"role": "AXButton", "title": "新邮件"},
+        }
+        adapter = _ScriptedRealtimeAdapter(
+            [
+                "click 300 260\n",  # step 0 (cruise) -> intercepted by pre_click_roi
+                "type 新年快乐\n",  # step 1 (roi=1, AXButton) -> BLOCKED (pre_click_not_executed!)
+                "click 480 420\n",  # step 2 (roi=1) -> real click focuses single-line 主题
+                f"type {long_body}\n",  # step 3 (roi=1, 主题) -> BLOCKED (focus_in_subject_field) & exits ROI!
+                "click 400 620\n",  # step 4 (full-screen inspect) -> click focuses 正文
+                f"type {long_body}\n",  # step 5 -> succeeds in 正文!
+                "done 已填好正文\n",
+            ]
+        )
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s.live = agent
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((20, 30, 40)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await agent._run_utterance(None, "正文写一段新春祝词", text_input=True)
+        await agent.close()
+        return ws, adapter
+
+    ws, adapter = asyncio.run(run())
+    dispatched_types = [c for c in ws.dispatched if c.startswith("type ")]
+    assert len(dispatched_types) == 1, ws.dispatched
+    assert "亲爱的朋友" in dispatched_types[0]
+    assert any("尚未真正点击" in t for t in adapter.texts)
+    assert any("单行主题栏" in t for t in adapter.texts)
+    assert adapter.crop_regions[4] is None, f"expected full-screen frame after subject guard: {adapter.crop_regions}"
+
+
+def test_qwen_direct_pre_draw_inspect_upgrades_cruise_draw_box_for_wide_and_compact_targets():
+    """Overlay `draw_box` emitted on a low-res cruise frame triggers 1-shot high-res inspect first
+    (even on readonly annotation goals): wide boxes upgrade to full-screen high-res; compact boxes
+    upgrade to a padded high-res ROI and remap local coordinates back to full-screen 0..1000."""
+
+    async def _run_case(first_cmd: str, second_cmd: str, *, expect_roi: bool):
+        sent_ink: list[dict] = []
+        frame_requests: list[dict] = []
+        holder: list[Session | None] = [None]
+
+        class _DrawWS:
+            def __init__(self) -> None:
+                self._step = 0
+
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                s = holder[0]
+                assert s is not None
+                loop = asyncio.get_running_loop()
+                mtype = msg.get("type")
+                if mtype == "ink.draw":
+                    sent_ink.append(dict(msg.get("data") or {}))
+                elif mtype == "frame.request":
+                    req = dict(msg.get("data") or {})
+                    frame_requests.append(req)
+                    reg = req.get("region")
+                    self._step += 1
+                    size = (992, 640) if reg else (1376, 896)
+                    img = _solid_frame((80 + self._step * 10, 90, 100), size=size)
+                    nseq = max(s.ring.seq, s.roi_ring.seq) + 1
+                    ts = s.clock.now() + 0.01
+                    meta: dict = {
+                        "seq": nseq,
+                        "width": size[0],
+                        "height": size[1],
+                        "display": 1,
+                        "scale": 2,
+                        "captured": ts,
+                    }
+                    if reg:
+                        meta["crop_region"] = [float(v) for v in reg]
+                    loop.call_soon(s.media, HEADER.pack(1, ts, nseq) + img)
+                    loop.call_soon(
+                        lambda m=meta, t=ts: asyncio.create_task(
+                            s.receive(
+                                json.dumps(
+                                    {
+                                        "type": "media.frame.meta",
+                                        "id": f"m_{m['seq']}",
+                                        "session": s.id,
+                                        "ts": t,
+                                        "data": m,
+                                    }
+                                )
+                            )
+                        )
+                    )
+
+        ws = _DrawWS()
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        s.capabilities.update({"frame.inspect", "frame.inspect.region", "ink.norm1000"})
+        s.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        adapter = _ScriptedRealtimeAdapter(
+            [
+                f"{first_cmd}\ndone 已框出\n",  # step 0 (cruise) -> intercepted by pre_draw_inspect!
+                f"{second_cmd}\ndone 已框出\n",  # step 1 (high-res) -> draws once accurately!
+            ]
+        )
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s.live = agent
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((25, 35, 45)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await agent._run_utterance(None, "帮我把最短的这一行框起来", text_input=True)
+        await agent.close()
+
+        rects = [m for m in sent_ink if m.get("shape") == "rect"]
+        assert len(frame_requests) == 1
+        assert (frame_requests[0].get("region") is not None) is expect_roi
+        assert len(rects) == 1
+        return rects[0], frame_requests[0]
+
+    # Case 1: Wide table row box -> full-screen high-res inspect, exact full-screen rect emitted once.
+    wide_rect, _ = asyncio.run(
+        _run_case("draw_box 95 630 790 45 最短", "draw_box 98 632 784 42 最短", expect_roi=False)
+    )
+    assert wide_rect["params"]["x"] == 98 and wide_rect["params"]["w"] == 784
+
+    # Case 2: Compact button box -> padded ROI high-res inspect, local coords remapped back to full-screen.
+    compact_rect, req = asyncio.run(
+        _run_case("draw_box 620 420 90 40 按钮", "draw_box 400 450 200 120 按钮", expect_roi=True)
+    )
+    rx, ry, rw, rh = req["region"]
+    assert rx <= compact_rect["params"]["x"] <= rx + rw
+    assert ry <= compact_rect["params"]["y"] <= ry + rh
+
+
+def test_qwen_direct_schedule_goal_injects_time_picker_guidance():
+    """Segmented date/time picker guidance is injected once on schedule/reminder goals and omitted otherwise."""
+
+    async def _run(goal: str) -> list[str]:
+        class _NoopWS:
+            async def send(self, raw: str) -> None:
+                return
+
+        s = Session(Config(stt="none"), _NoopWS())
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.capture_mode = "screen"
+        adapter = _ScriptedRealtimeAdapter(["done 已完成\n"])
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s.live = agent
+        await agent.start()
+        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((30, 40, 50)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
+                }
+            )
+        )
+        await agent._run_utterance(None, goal, text_input=True)
+        await agent.close()
+        return adapter.texts
+
+    sched_texts = asyncio.run(_run("创建明天3点到4点的日程，产品复盘会，提前15分钟提醒"))
+    assert any("15:00-16:00" in t and "分段日期/时间控件" in t for t in sched_texts)
+
+    plain_texts = asyncio.run(_run("打开备忘录写一段项目笔记"))
+    assert all("分段日期/时间控件" not in t for t in plain_texts)

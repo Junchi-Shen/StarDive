@@ -125,6 +125,7 @@ RECEIPTS = frozenset(
         "no_command_retry",
         "loop_blocked_same_zone",
         "focus_in_recipient_field",
+        "focus_in_subject_field",
         "no_change_done_retry",
         "pre_click_not_executed",
         "roi_coord_frame_mismatch",

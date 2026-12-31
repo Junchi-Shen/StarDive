@@ -97,6 +97,31 @@ _MULTI_RECIPIENT_GOAL_RE = re.compile(
     r"\b(?:cc|bcc|also\s+send\s+to|and\s+also|both\s+recipients|multiple\s+recipients)\b)",
     re.I,
 )
+_BODY_OR_SUBJECT_ONLY_GOAL_RE = re.compile(
+    r"(?:主题|标题|正文|邮件内容|消息内容|祝词|祝福|写一[段篇封份]|"
+    r"\b(?:subject|body|greeting|message\s+body|email\s+body)\b)",
+    re.I,
+)
+_RECIPIENT_GOAL_CUE_RE = re.compile(
+    r"(?:收件人|抄送|密送|联系人|发给|发送给|邮箱|地址|"
+    r"\b(?:recipient|recipients|send\s+to|cc|bcc|email\s+address)\b)",
+    re.I,
+)
+_BODY_ONLY_GOAL_RE = re.compile(
+    r"(?:正文|邮件内容|消息内容|祝词|祝福|写一[段篇封份]|总结|周报|日报|"
+    r"\b(?:body|greeting|summary|message\s+body|email\s+body)\b)",
+    re.I,
+)
+_SUBJECT_GOAL_CUE_RE = re.compile(r"(?:主题|标题|\bsubject\b|\btitle\b)", re.I)
+
+# Calendar / schedule / segmented date-time picker tasks (interaction semantics, never by app name).
+_SCHEDULE_TIME_PICKER_GOAL_RE = re.compile(
+    r"(?:日程|会议|预约|提醒|闹钟|日历|排期|复盘会|例会|周会|站会|"
+    r"提前\s*\d+\s*(?:分钟|小时)|"
+    r"(?:明天|后天|今天|下周[一二三四五六日天]?|\d+月\d+[日号])\s*(?:上午|下午|晚上|中午)?\s*\d{1,2}\s*(?:点|时|:|：)\s*(?:到|至|-|—)\s*\d{1,2}\s*(?:点|时)|"
+    r"\b(?:calendar|schedule|meeting|event|appointment|reminder|alarm|date\s*picker|time\s*picker)\b)",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -238,6 +263,8 @@ def should_block_type_in_recipient_field(
 
     - Always permits typing an email address (or comma-separated addresses).
     - Always intercepts clear prose/body text (`looks_like_email_body_text`).
+    - When `goal_text` explicitly targets subject/body/content without requesting a recipient
+      (e.g. a follow-up turn "主题和正文都是新年快乐"), intercepts non-email text of any length.
     - After a recipient has already been typed and confirmed/selected in this turn, also intercepts
       short non-email text (e.g. "测试" / "你好") unless the user's goal mentions multiple recipients.
     """
@@ -248,11 +275,46 @@ def should_block_type_in_recipient_field(
         return False
     if looks_like_email_body_text(cleaned):
         return True
+    if goal_text and "@" not in cleaned:
+        if _BODY_OR_SUBJECT_ONLY_GOAL_RE.search(goal_text) and not _RECIPIENT_GOAL_CUE_RE.search(goal_text):
+            return True
     if prior_recipient_selected and "@" not in cleaned:
         if goal_text and _MULTI_RECIPIENT_GOAL_RE.search(goal_text):
             return False
         return True
     return False
+
+
+def should_block_type_in_subject_field(
+    text: str,
+    *,
+    goal_text: str = "",
+) -> bool:
+    """Decide whether a `type` command should be intercepted while focus is in a single-line subject field.
+
+    Permits concise subject lines (even when a turn asks for both subject and body),
+    while blocking clearly long multi-sentence body prose or body-only goals from corrupting
+    the subject field.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    if len(cleaned) >= 60 and (_SENTENCE_PUNCT_RE.search(cleaned) or len(cleaned) >= 90):
+        return True
+    if goal_text and _BODY_ONLY_GOAL_RE.search(goal_text) and not _SUBJECT_GOAL_CUE_RE.search(goal_text):
+        if len(cleaned) >= 12 or _SENTENCE_PUNCT_RE.search(cleaned):
+            return True
+    return False
+
+
+def is_schedule_or_time_picker_goal(text: str | None) -> bool:
+    """Return True when the goal involves scheduling an event, reminder, or setting a date/time picker."""
+    from freefall.audio.utterance import clean_transcript
+
+    cleaned = clean_transcript(text or "")
+    if not cleaned:
+        return False
+    return bool(_SCHEDULE_TIME_PICKER_GOAL_RE.search(cleaned))
 
 
 def describe_crop_region_zh(crop_region: tuple[float, float, float, float] | None) -> str:
