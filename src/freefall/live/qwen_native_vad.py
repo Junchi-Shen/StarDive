@@ -523,9 +523,7 @@ class QwenNativeVadDuplex:
                     seq=seq,
                 )
                 pending_confirm = (
-                    a._effective_pending_confirm()
-                    if hasattr(a, "_effective_pending_confirm")
-                    else a._pending_confirm
+                    a._effective_pending_confirm() if hasattr(a, "_effective_pending_confirm") else a._pending_confirm
                 )
                 if pending_confirm is not None:
                     turn.audio_only_confirm = True
@@ -1470,9 +1468,7 @@ class QwenNativeVadDuplex:
                 return
 
             pending_after_drain = (
-                a._effective_pending_confirm()
-                if hasattr(a, "_effective_pending_confirm")
-                else a._pending_confirm
+                a._effective_pending_confirm() if hasattr(a, "_effective_pending_confirm") else a._pending_confirm
             )
             if pending_after_drain is not None:
                 c.audio_only_confirm = True

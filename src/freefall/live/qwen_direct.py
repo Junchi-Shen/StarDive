@@ -5181,7 +5181,11 @@ class QwenDirectLiveAgent:
             pending_confirm_for_turn = None
         stale_confirm_cutoff = (
             pending_confirm_for_turn.created_at
-            + (_SELF_QUIT_CONFIRM_SETTLE_S if _pending_confirm_verb(pending_confirm_for_turn) == "quit_self" and audio_pcm else 0.0)
+            + (
+                _SELF_QUIT_CONFIRM_SETTLE_S
+                if _pending_confirm_verb(pending_confirm_for_turn) == "quit_self" and audio_pcm
+                else 0.0
+            )
             if pending_confirm_for_turn is not None
             else None
         )
@@ -5212,7 +5216,11 @@ class QwenDirectLiveAgent:
         self_quit_explicitly_resolved = False
         confirm_text_input = text_input and not spoken_fallback
         if audio_pcm or text_input:
-            if pending_confirm_for_turn is not None and _pending_confirm_verb(pending_confirm_for_turn) == "quit_self" and audio_pcm:
+            if (
+                pending_confirm_for_turn is not None
+                and _pending_confirm_verb(pending_confirm_for_turn) == "quit_self"
+                and audio_pcm
+            ):
                 self._active_self_quit_confirm_authority = turn_authority
                 self._in_flight_self_quit_confirm = pending_confirm_for_turn
             self._pending_confirm = None
@@ -5567,7 +5575,9 @@ class QwenDirectLiveAgent:
             and _pending_confirm_verb(pending_confirm_for_turn) == "quit_self"
             and not declining
             and bool(confirm_approve_reply)
-            and _is_confirm_approve_phrase(confirm_approve_reply, pending_confirm_for_turn, text_input=confirm_text_input)
+            and _is_confirm_approve_phrase(
+                confirm_approve_reply, pending_confirm_for_turn, text_input=confirm_text_input
+            )
         )
         self_quit_emitted = False
         if declining or approving_self_quit_direct:
@@ -5877,7 +5887,11 @@ class QwenDirectLiveAgent:
                                 active_native_turn.cancel_event.set()
                                 active_native_turn.stop_tx()
                             active_native_turn = None
-                        elif self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
+                        elif (
+                            self.duplex
+                            and self.duplex.active
+                            and (self.duplex.active.sent or self.duplex.active.preview)
+                        ):
                             await self.duplex.clear_active_audio()
                         elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
                             with suppress(Exception):
@@ -7337,7 +7351,8 @@ class QwenDirectLiveAgent:
                                 await self._confirm_latched_windows_open()
                             was_audio_only_confirm = audio_only_confirm_step and pending_confirm_for_turn is not None
                             was_self_quit_audio_confirm = bool(
-                                was_audio_only_confirm and _pending_confirm_verb(pending_confirm_for_turn) == "quit_self"
+                                was_audio_only_confirm
+                                and _pending_confirm_verb(pending_confirm_for_turn) == "quit_self"
                             )
                             if (
                                 was_self_quit_audio_confirm
