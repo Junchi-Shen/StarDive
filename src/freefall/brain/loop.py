@@ -592,7 +592,7 @@ class Brain:
         self._stroke_points = 0
         self._stroke_capped = False
         self._opened: str | None = None  # name of the last `open "..."` that ran
-        self._open_readback: tuple[str, int] | None = None
+        self._open_readback: tuple[str, int | None] | None = None
         self.said: list[str] = []  # say lines, in order (follow-up context)
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
@@ -724,6 +724,7 @@ class Brain:
                 or self.task_from_partial
                 or self.transcript
                 or not single_app_request(self.task, opened[0])
+                or opened[1] is None
                 or frame.seq <= opened[1]
                 or not self._shows_input(frame)
             ):

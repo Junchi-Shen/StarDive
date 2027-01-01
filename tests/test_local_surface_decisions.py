@@ -157,3 +157,16 @@ def test_inflight_focus_read_cannot_verify_an_obsolete_frame():
         assert await brain._surface_evidence("step_done", old) is None
 
     asyncio.run(run())
+
+
+def test_open_without_pre_action_frame_number_cannot_claim_success():
+    async def run():
+        brain, _, _, _ = make([], decider=LocalDecider())
+        brain.task = "open Desk"
+        brain._open_readback = ("Desk", None)
+        brain.frontmost_app = lambda: "Desk"
+        brain.front_bundle = _other_bundle
+        assert await brain._surface_evidence("step_done", brain.ring.newest()) is None
+        assert await brain._verify_done("Desk opened") == 0.5
+
+    asyncio.run(run())
