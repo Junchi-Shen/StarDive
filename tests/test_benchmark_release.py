@@ -1,11 +1,14 @@
 """Offline admission, cross-window ordering and last-mile release authorization."""
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from benchmark_checkout import stage_benchmark_checkout
 from benchmark_approval_fixture import allow_fixture, laboratory_body, laboratory_sign
 from scripts import upload_oss
 from scripts.ci import benchmark_gate as smoke
@@ -25,6 +28,29 @@ def candidate(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     (tmp_path / DMG).write_bytes(b"test-only application")
     return gate.subject(tmp_path, "1.2.3", [DMG])
+
+
+def test_staged_packaging_smoke_is_self_contained_and_fails_closed(tmp_path):
+    staged = tmp_path / "staged [2026]"
+    stage_benchmark_checkout(staged)
+    gate_file = staged / "scripts/ci/benchmark_gate.py"
+    projection = staged / "scripts/ci/benchmark/observations.json"
+    installed = smoke.DATA / "observations.json"
+    assert not projection.samefile(installed) and not gate_file.is_symlink()
+    command = [sys.executable, "-I", "-B", "-S", str(gate_file), "smoke"]
+
+    def run():
+        return subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=20)
+
+    correct = run()
+    assert correct.returncode == 0, correct.stderr
+    assert json.loads(correct.stdout)["revision"] == smoke.load_contract()["revision"]
+    projection.write_bytes(projection.read_bytes() + b" ")
+    changed = run()
+    assert changed.returncode == 1 and "changed benchmark projection" in changed.stderr
+    projection.unlink()
+    missing = run()
+    assert missing.returncode == 1 and "Benchmark smoke blocked" in missing.stderr
 
 
 def test_offline_projection_matches_the_declared_program():
