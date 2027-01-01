@@ -842,6 +842,10 @@ def test_live_disk_writer_completes_while_shared_executor_is_busy(tmp_path, monk
 
     monkeypatch.setenv("STARDIVE_MEMORY_KEY", "X" * 32)
     marker = ContextVar("test_writer_context", default=None)
+    initialized = []
+    monkeypatch.setattr(
+        "freefall.live.qwen_direct.configure_disk_worker", lambda: initialized.append(threading.get_ident())
+    )
 
     async def run():
         loop = asyncio.get_running_loop()
@@ -887,6 +891,7 @@ def test_live_disk_writer_completes_while_shared_executor_is_busy(tmp_path, monk
                 assert [r[0] for r in seen] == ["before", "after"]
                 assert len({r[1] for r in seen}) == 1 and seen[0][1] != worker
                 assert all(r[2] == "writer" for r in seen)
+                assert initialized == [seen[0][1]]
                 assert agent.stats["write_failures"] == 0
                 assert ctx.store.table_counts()["history_items"] == 1
                 assert "local note" in ctx.store.read_file(ctx._prefix + "vfs/notes.md")

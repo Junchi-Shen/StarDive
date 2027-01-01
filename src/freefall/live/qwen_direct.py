@@ -203,6 +203,7 @@ from . import spoken_decision
 from .agent import live_platform, offers_open, windows_desktop_open
 from .base import resample_pcm16
 from .seed_context import shared_frame_bounds
+from .worker_priority import configure_disk_worker
 
 _log = logging.getLogger(__name__)
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
@@ -3094,7 +3095,9 @@ class QwenDirectLiveAgent:
         # The default executor also serves unrelated reads and slow provider
         # work. Reserve a serial lane for this session. No thread is started
         # for an in-memory store unless it is later upgraded to disk.
-        pool = self.context.disk_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stardive-memory")
+        pool = self.context.disk_worker = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="stardive-memory", initializer=configure_disk_worker
+        )
         try:
             while True:
                 item = await self._write_queue.get()
