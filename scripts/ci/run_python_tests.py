@@ -2,7 +2,9 @@
 """Run the Python test suite across parallel file shards using stdlib only.
 
 Each shard runs in its own pytest subprocess with an isolated ``--basetemp`` and
-(when ``--coverage`` is set) its own ``COVERAGE_FILE``. Shards are balanced by
+(for instrumented shards) its own ``COVERAGE_FILE``. A mandatory latency test
+runs before the instrumented suite, which covers the same write workload.
+Shards are balanced by
 test file size (LPT greedy bin-packing) so wall-clock time scales down cleanly
 on multi-core CI runners without introducing third-party test-runner plugins.
 """
@@ -138,14 +140,25 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: no test files found under {args.tests_dir}", file=sys.stderr)
         return NO_TESTS_COLLECTED
 
-    # The 2 ms event-loop assertion measures wall time. Run the complete
-    # suite containing it before other CPU-bound pytest workers compete
-    # for the same runner. It still has full coverage and failure handling.
-    timing = ROOT / "tests" / "test_lane_c_readonly_and_memory.py"
-    isolated = timing in files
-    shards = partition_files([p for p in files if p != timing], args.workers)
-    if isolated:
-        shards.insert(0, [timing])
+    # Wall time includes the tracer and competing shards. Run the 2 ms
+    # gate once before both. The ordinary integrity test exercises the
+    # identical 25-frame workload with line coverage enabled.
+    timing = ROOT / "tests" / "test_lane_c_write_latency.py"
+    # CPU contention can distort growth comparisons, expire the simulated
+    # desktop between observations, or delay a scheduled repaint. Keep the
+    # real deadlines and normal coverage, but run these files serially.
+    observations = [
+        ROOT / "tests" / "test_gate_backtracking.py",
+        ROOT / "tests" / "test_configurable_token_limit.py",
+        ROOT / "tests" / "test_realtime_inspect_roi.py",
+        ROOT / "tests" / "test_fastbrain_post_wait_and_roi.py",
+    ]
+    observed = [p for p in observations if p in files]
+    isolated = [[timing]] if timing in files else []
+    if observed:
+        isolated.append(observed)
+    parallel = partition_files([p for p in files if p != timing and p not in observed], args.workers)
+    shards = isolated + parallel
     args.basetemp.mkdir(parents=True, exist_ok=True)
     cov_dir: Path | None = None
     if args.coverage:
@@ -163,19 +176,24 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.monotonic()
     failed: list[tuple[int, int, str]] = []
     empty = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(shards) - int(isolated))) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(parallel))) as pool:
         futures = []
         for idx, shard in enumerate(shards, start=1):
+            no_trace = shard == [timing]
+            if no_trace:
+                print("  [latency] isolated, without line tracing, 2 ms maximum", flush=True)
+            elif shard == observed:
+                print(f"  [timing] {len(shard)} file(s) before parallel workers", flush=True)
             future = pool.submit(
                 _run_shard,
                 idx,
                 shard,
                 python=sys.executable,
                 basetemp_root=args.basetemp,
-                coverage_dir=cov_dir,
+                coverage_dir=None if no_trace else cov_dir,
             )
             futures.append(future)
-            if isolated and idx == 1:
+            if idx <= len(isolated):
                 future.result()
         for fut in concurrent.futures.as_completed(futures):
             idx, elapsed, proc = fut.result()

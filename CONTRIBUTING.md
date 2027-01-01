@@ -56,6 +56,22 @@ are pinned and checksum-verified into `.tools/` by `scripts/ci/tools.sh`
 install 1.98.1 --component clippy,rustfmt` and `rustup target add
 x86_64-pc-windows-msvc --toolchain 1.98.1`).
 
+The Python gate measures 25 encrypted frame writes in
+`tests/test_lane_c_write_latency.py` before starting other pytest workers.
+Both enqueue time and callback jitter must stay strictly below 2 ms for every
+sample. The measurement runs once without line tracing. The ordinary suite
+runs the same workload and integrity assertions under coverage in
+`tests/test_lane_c_readonly_and_memory.py`. Either failure blocks the gate.
+The timing report includes the peak callback's phase and loop-thread CPU
+time for diagnosis. The whole elapsed time counts toward the limit. Disk
+writes use a private single-thread executor. Hosts with pthread QoS can
+run storage at utility priority without changing the event-loop thread or
+the shared executor. Hosts without that facility retain their defaults.
+
+A separate, sequential shard runs growth comparisons and real-time
+observations before parallel workers start. It retains the usual line
+coverage, freshness deadlines, timing limits and failure handling.
+
 Run `make tools` to install the full set. Individual CI targets install only
 their required binaries and share the same pinned Python tools environment
 when needed. The standalone `make ci-leaks` and `make ci-conflicts` scans
@@ -94,6 +110,12 @@ When changing a benchmark or preparing a release, run `make bench-check` on
 the checkout. It checks recorded trial counts and regenerates the published
 page in memory. See the [regression guide](scripts/bench_regressions.md)
 for speech endpoint controls and comparisons of saved reports.
+
+The archive can legitimately contain unsuccessful trials. A passing archive
+check certifies its accounting only. For a fresh evaluation, use the scoring
+commands in [Benchmark exit status](scripts/benchmark-status.md). Keep the raw
+output on failure and propagate the process exit code. Do not use
+`--report-only` for acceptance checks.
 
 ## Rules
 

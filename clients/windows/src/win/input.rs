@@ -7,6 +7,8 @@
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
 
+use std::io::Write;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::Input;
@@ -19,8 +21,8 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, GetKeyboardState, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
-    KEYBD_EVENT_FLAGS, KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput,
-    SetKeyboardState, VIRTUAL_KEY, VkKeyScanExW,
+    KEYBD_EVENT_FLAGS, KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyExW, MapVirtualKeyW,
+    SendInput, SetKeyboardState, VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId, IsWindow,
@@ -71,6 +73,12 @@ pub struct WinInput {
     /// windows never overwrite where a held modifier must be released.
     bg_key_targets: Vec<(String, TargetBinding, Option<isize>)>,
     activated: Option<super::launch::Activation>,
+    /// Active task ID synced via `Input::set_task_id` (1:1 with macOS `ClientSession.activeTaskID`).
+    /// `last_opened_exe` is only populated while a task is active and resets strictly when `active_task_id` changes.
+    active_task_id: Option<String>,
+    /// Verified local `.exe` path of the last desktop app opened in the active task
+    /// (for routing subsequent `http`/`https` URLs to a browser the task just opened, 1:1 with macOS).
+    last_opened_exe: Option<String>,
     // Full-screen background typing stays bound to the last successful click.
     clicked: Option<(TargetBinding, isize)>,
     /// Structural executable identity `(exe_name, stem)` of the bound background target.
@@ -81,9 +89,13 @@ pub struct WinInput {
     swapped: bool,
     posted_at: Option<Instant>,
     posted_via: Option<&'static str>,
+    opened_bundle: Option<String>,
     /// True only when the last foreground Drive `type` passed bounded content-free
     /// UIA value readback (`#721`). Cleared on every subsequent command or take.
     drive_type_verified: bool,
+    /// Quit outcome (`"exited"` or `"dialog_shown"`) from the last foreground Drive
+    /// `Alt+F4` quit chord. Cleared on every subsequent command or take.
+    quit_outcome: Option<&'static str>,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -139,8 +151,84 @@ pub(super) fn post_raw(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Resul
     Ok(at)
 }
 
+fn resolve_foreground_for_keys<H, FRead, FValid, FStopped, FNow, FSleep>(
+    budget: Duration,
+    step: Duration,
+    mut read: FRead,
+    mut is_valid: FValid,
+    mut stopped: FStopped,
+    mut now: FNow,
+    mut sleep: FSleep,
+) -> (H, bool)
+where
+    FRead: FnMut() -> H,
+    FValid: FnMut(&H) -> bool,
+    FStopped: FnMut() -> bool,
+    FNow: FnMut() -> Instant,
+    FSleep: FnMut(Duration),
+{
+    let mut front = read();
+    if is_valid(&front) || budget.is_zero() {
+        return (front, false);
+    }
+    let deadline = now() + budget;
+    let mut retried = false;
+    loop {
+        if stopped() {
+            return (front, retried);
+        }
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return (front, retried);
+        }
+        let wait = if step.is_zero() { remaining } else { remaining.min(step) };
+        sleep(wait);
+        retried = true;
+        if stopped() {
+            return (front, retried);
+        }
+        front = read();
+        if is_valid(&front) {
+            return (front, true);
+        }
+    }
+}
+
 pub(super) fn in_scope_for(h: HWND, display_spec: Option<&str>) -> bool {
     scoped_for(h, None, display_spec)
+}
+
+pub(super) fn is_own_window_pid(pid: u32, self_pid: u32, image_path: Option<&str>) -> bool {
+    pid != 0
+        && (pid == self_pid
+            || image_path.is_some_and(|path| path.to_ascii_lowercase().ends_with("\\stardivedesktop.exe")))
+}
+
+pub(super) fn is_own_window_hwnd(h: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsWindowVisible};
+    // SAFETY: read-only window queries. A destroyed window fails closed.
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    if root.0.is_null() || !unsafe { IsWindowVisible(h) }.as_bool() {
+        return false;
+    }
+    let pid = probe::pid_of(root);
+    is_own_window_pid(pid, std::process::id(), probe::image_path(pid).as_deref())
+}
+
+fn is_own_window_on_display(h: HWND, point: Option<POINT>, display_spec: Option<&str>) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsWindowVisible};
+    // SAFETY: read-only window queries.
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    if root.0.is_null() || !unsafe { IsWindowVisible(h) }.as_bool() {
+        return false;
+    }
+    let pid = probe::pid_of(root);
+    is_own_window_pid(pid, std::process::id(), probe::image_path(pid).as_deref())
+        && on_selected_display_for(root, point, display_spec)
+}
+
+fn is_blocking_own_window_hit(is_own_window: bool, is_pass_through_overlay: bool) -> bool {
+    is_own_window && !is_pass_through_overlay
 }
 
 // For clicks check the actual pixel. MonitorFromWindow only identifies the
@@ -153,9 +241,7 @@ pub(super) fn scoped_for(h: HWND, point: Option<POINT>, display_spec: Option<&st
         return false;
     }
     let pid = probe::pid_of(root);
-    if pid == std::process::id()
-        || probe::image_path(pid).is_some_and(|path| path.to_ascii_lowercase().ends_with("\\stardivedesktop.exe"))
-    {
+    if is_own_window_pid(pid, std::process::id(), probe::image_path(pid).as_deref()) {
         return false;
     }
     on_selected_display_for(root, point, display_spec)
@@ -670,6 +756,63 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
     }
 }
 
+fn scan_fn(layout: HKL) -> impl Fn(u16) -> u16 {
+    move |vk| {
+        // SAFETY: pure virtual-key to hardware scan-code translation (`CAP-PRIM-04`).
+        let mut code = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC, Some(layout)) };
+        if code == 0 {
+            code = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) };
+        }
+        let scan = (code & 0xFF) as u16;
+        if scan != 0 { scan } else { keys::set1_fallback_scan(vk) }
+    }
+}
+
+fn diag_log_dir() -> Option<std::path::PathBuf> {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let service_logs = std::path::PathBuf::from(local_app_data)
+            .join("StarDive")
+            .join("Service")
+            .join(".stardive")
+            .join("logs");
+        if service_logs.is_dir() {
+            return Some(service_logs);
+        }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let legacy_logs = std::path::PathBuf::from(profile).join(".stardive").join("logs");
+        if legacy_logs.is_dir() {
+            return Some(legacy_logs);
+        }
+    }
+    None
+}
+
+/// Emit a secret/PII-free structured diagnostic line (`CAP-PRIM-04`) to stderr and,
+/// when StarDive's desktop log directory exists (`%LOCALAPPDATA%\StarDive\Service\.stardive\logs`,
+/// falling back to `%USERPROFILE%\.stardive\logs`), best-effort append it to a dedicated
+/// size-capped `desktop-input.log` (avoiding sharing contention with `desktop-bridge.log`).
+pub(super) fn record_diag_line(line: &str) {
+    static DIAG_LOG_LOCK: Mutex<()> = Mutex::new(());
+    let clean = line.replace(['\r', '\n'], " ");
+    eprintln!("{clean}");
+    let Some(dir) = diag_log_dir() else {
+        return;
+    };
+    let _guard = DIAG_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let log = dir.join("desktop-input.log");
+    if let Ok(meta) = std::fs::metadata(&log)
+        && meta.len() > 262_144
+    {
+        let backup = dir.join("desktop-input.1.log");
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(&log, &backup);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+        let _ = writeln!(file, "{clean}");
+    }
+}
+
 struct Physical(DPI_AWARENESS_CONTEXT);
 impl Physical {
     fn enter() -> Result<Self, String> {
@@ -700,13 +843,92 @@ fn physical_cursor() -> Result<POINT, String> {
     Ok(point)
 }
 
+fn has_held_mouse_button(held: &Held) -> bool {
+    use freefall_client_core::lines::Button;
+    held.has_button(Button::Left) || held.has_button(Button::Right) || held.has_button(Button::Middle)
+}
+
+fn drive_pointer_geometry(
+    events: &[PlannedEvent],
+    start_cursor: POINT,
+    initially_down: bool,
+) -> (Vec<POINT>, Vec<(POINT, POINT)>) {
+    let mut points = Vec::new();
+    let mut segments = Vec::new();
+    let mut cur = start_cursor;
+    let mut button_down = initially_down;
+    for e in events {
+        match e {
+            PlannedEvent::MouseMove { x, y } => {
+                let next = POINT {
+                    x: x.floor() as i32,
+                    y: y.floor() as i32,
+                };
+                if button_down {
+                    if points.is_empty() {
+                        points.push(cur);
+                    }
+                    segments.push((cur, next));
+                }
+                points.push(next);
+                cur = next;
+            }
+            PlannedEvent::MouseDown { .. } => {
+                points.push(cur);
+                button_down = true;
+            }
+            PlannedEvent::MouseUp { .. } => {
+                points.push(cur);
+                button_down = false;
+            }
+            PlannedEvent::Scroll { .. } => {
+                points.push(cur);
+            }
+            _ => {}
+        }
+    }
+    (points, segments)
+}
+
 fn hit_at(point: POINT, target: Option<TargetBinding>, display_spec: Option<&str>) -> Result<HWND, String> {
     // SAFETY: the hit handle is queried, never retained as authority.
     let h = unsafe { WindowFromPhysicalPoint(point) };
-    if h.0.is_null() || !target.map_or_else(|| scoped_for(h, Some(point), display_spec), |t| owned_by(h, t)) {
+    if h.0.is_null() {
         return Err("off_target_window: hit".into());
     }
-    Ok(h)
+    if let Some(t) = target {
+        if !owned_by(h, t) {
+            return Err("off_target_window: hit".into());
+        }
+        return Ok(h);
+    }
+    if scoped_for(h, Some(point), display_spec) {
+        return Ok(h);
+    }
+    if is_own_window_on_display(h, Some(point), display_spec) {
+        return Err(freefall_client_core::backend::OFF_TARGET_OWN_FLOATING_WINDOW.into());
+    }
+    Err("off_target_window: hit".into())
+}
+
+fn require_drive_on_target(
+    events: &[PlannedEvent],
+    cursor: (f64, f64),
+    on_target: &dyn Fn(f64, f64) -> Result<(), String>,
+    keys_on_target: bool,
+) -> Result<(), String> {
+    let pointer_err = std::cell::RefCell::new(None::<String>);
+    let check = |x: f64, y: f64| match on_target(x, y) {
+        Ok(()) => true,
+        Err(e) => {
+            *pointer_err.borrow_mut() = Some(e);
+            false
+        }
+    };
+    match keys::require_on_target(events, cursor, &check, keys_on_target) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(pointer_err.into_inner().unwrap_or(err)),
+    }
 }
 
 // Split at each down, including the second half of double click. Return the
@@ -776,6 +998,7 @@ impl WinInput {
 
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
         self.drive_type_verified = false;
+        self.quit_outcome = None;
         self.posted_at = None;
         self.posted_via = None;
         let display_spec = self.display_filter.resolve();
@@ -798,6 +1021,18 @@ impl WinInput {
         let _physical = Physical::enter()?;
         let _ = monitor::motion_epoch().ok_or("mode_unavailable: stopped")?;
         let cursor = physical_cursor()?;
+        let (pt_points, pt_segments) = drive_pointer_geometry(events, cursor, has_held_mouse_button(&self.held));
+        let mut pass_through = if has_non_release {
+            Some(monitor::OwnOverlayPassThroughGuard::acquire_for_points(
+                &pt_points,
+                &pt_segments,
+                25,
+            )?)
+        } else {
+            // Release-only commands (`release mouse`) must never abort and leave held OS
+            // mouse buttons stuck down if overlay pass-through cannot be acquired.
+            monitor::OwnOverlayPassThroughGuard::acquire_for_points(&pt_points, &pt_segments, 25).ok()
+        };
         let mut at = cursor;
         let mut down = None;
         for e in events {
@@ -816,8 +1051,27 @@ impl WinInput {
         // full-screen single-screen Drive enforces own-UI and shared-display
         // isolation on both pointer and keyboard while allowing same-display
         // IME/popup windows (1:1 with macOS `acceptsSharedDisplayKey`).
+        let has_key_event = events
+            .iter()
+            .any(|e| matches!(e, PlannedEvent::KeyDown { .. } | PlannedEvent::Unicode { .. }));
         // SAFETY: plain foreground query.
-        let front = unsafe { GetForegroundWindow() };
+        let front = if has_key_event {
+            let (h, retried) = resolve_foreground_for_keys(
+                super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+                super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+                || unsafe { GetForegroundWindow() },
+                |h| !h.0.is_null() && probe::pid_of(*h) != 0,
+                super::interrupt::token_stopped,
+                Instant::now,
+                std::thread::sleep,
+            );
+            if retried && !h.0.is_null() {
+                super::desktop_guard::require_dispatch()?;
+            }
+            h
+        } else {
+            unsafe { GetForegroundWindow() }
+        };
         let on_target = |x: f64, y: f64| {
             hit_at(
                 POINT {
@@ -827,9 +1081,9 @@ impl WinInput {
                 target,
                 spec,
             )
-            .is_ok()
+            .map(|_| ())
         };
-        keys::require_on_target(
+        require_drive_on_target(
             events,
             (cursor.x as f64, cursor.y as f64),
             &on_target,
@@ -853,7 +1107,12 @@ impl WinInput {
             let Some(start_time) = probe::start_time(pid) else {
                 return Err("stale_target".into());
             };
-            Some((front_hwnd, pid, start_time))
+            // Snapshot all pre-existing top-level HWNDs of `pid` (including minimized or
+            // hidden sibling windows) so restoring a sibling window after Alt+F4 is never
+            // misclassified as a newly opened confirmation modal (`dialog_shown`).
+            let mut pre_existing_windows = probe::all_owned_hwnds(pid);
+            pre_existing_windows.insert(front_hwnd.0 as isize);
+            Some((front_hwnd, pid, start_time, pre_existing_windows))
         } else {
             None
         };
@@ -919,10 +1178,13 @@ impl WinInput {
         let is_drag = is_drag_sequence(events);
         let mut first_posted_at: Option<Instant> = None;
         let mut drop_posted_at: Option<Instant> = None;
-        let driven = keys::drive_checked(
+        let mut any_mouse_posted = false;
+        let mut key_stats = keys::KeyboardDispatchStats::default();
+        let driven = keys::drive_checked_with_scan(
             events,
             screen,
             &layout_fn(layout),
+            &scan_fn(layout),
             &mut self.held,
             &mut |batch| {
                 guarded_send(
@@ -930,6 +1192,13 @@ impl WinInput {
                     |records| {
                         if is_release_only(records) {
                             let sent = super::interrupt::send(records, self.swapped, send_release_raw);
+                            if sent > 0
+                                && records[..sent.min(records.len())]
+                                    .iter()
+                                    .any(|r| matches!(r, Record::Mouse { .. }))
+                            {
+                                any_mouse_posted = true;
+                            }
                             if is_drag
                                 && sent > 0
                                 && first_posted_at.is_some()
@@ -949,8 +1218,17 @@ impl WinInput {
                         }
                         let pre = Instant::now();
                         let sent = super::interrupt::send(records, self.swapped, send_raw);
-                        if sent > 0 && first_posted_at.is_none() {
-                            first_posted_at = Some(pre);
+                        if sent > 0 {
+                            key_stats.record(&records[..sent.min(records.len())]);
+                            if records[..sent.min(records.len())]
+                                .iter()
+                                .any(|r| matches!(r, Record::Mouse { .. }))
+                            {
+                                any_mouse_posted = true;
+                            }
+                            if first_posted_at.is_none() {
+                                first_posted_at = Some(pre);
+                            }
                         }
                         if is_drag
                             && sent > 0
@@ -974,6 +1252,15 @@ impl WinInput {
             },
             &super::interrupt::check,
         );
+        if any_mouse_posted && let Some(guard) = pass_through.as_mut() {
+            guard.mark_posted();
+        }
+        drop(pass_through);
+        if key_stats.vk_count > 0 || key_stats.unicode_count > 0 {
+            // SAFETY: read-only foreground window class name for sanitized diagnostics (`CAP-PRIM-04`).
+            let fg_class = probe::class_name(unsafe { GetForegroundWindow() });
+            record_diag_line(&keys::format_keyboard_diag(key_stats, &fg_class));
+        }
         self.posted_at = if driven.is_ok() {
             drop_posted_at.or(first_posted_at)
         } else {
@@ -987,34 +1274,50 @@ impl WinInput {
             return Err(reason);
         }
         driven?;
-        if let Some((front_hwnd, pid, start_time)) = quit_target {
-            let started = Instant::now();
-            let deadline = started + drive_readback::QUIT_SETTLE_TIMEOUT;
+        if let Some((front_hwnd, pid, start_time, pre_existing_windows)) = quit_target {
             let quit_user_input = monitor::user_input_count();
-            loop {
-                if monitor::user_input_count() != quit_user_input {
-                    return Err("stale_context: user input during quit settle".into());
-                }
-                // SAFETY: plain read-only HWND/process liveness checks.
-                let closed = probe::start_time(pid) != Some(start_time)
-                    || unsafe { !IsWindow(Some(front_hwnd)).as_bool() || !IsWindowVisible(front_hwnd).as_bool() };
-                if closed {
-                    return Ok("hid-events");
-                }
-                if started.elapsed() >= drive_readback::QUIT_MODAL_EARLY_DETECT {
-                    // SAFETY: plain foreground check for a same-PID confirmation modal
-                    // (e.g. "Save changes?") while the original window stays visible.
+            let outcome = settle_quit_outcome(
+                drive_readback::QUIT_SETTLE_TIMEOUT,
+                drive_readback::QUIT_MODAL_EARLY_DETECT,
+                drive_readback::QUIT_POLL_STEP,
+                || monitor::user_input_count() != quit_user_input,
+                || {
+                    // SAFETY: plain read-only HWND/process liveness checks.
+                    probe::start_time(pid) != Some(start_time)
+                        || unsafe { !IsWindow(Some(front_hwnd)).as_bool() || !IsWindowVisible(front_hwnd).as_bool() }
+                },
+                || {
+                    // SAFETY: plain read-only foreground check for a newly shown visible
+                    // non-cloaked non-toolwindow same-PID confirmation modal inside the
+                    // shared display while the original window stays open and visible.
                     let now_front = unsafe { GetForegroundWindow() };
-                    if !now_front.is_invalid() && now_front != front_hwnd && probe::owner_of(now_front).0 == pid {
-                        return Err("effect_unknown".into());
+                    let now_raw = now_front.0 as isize;
+                    if now_front.is_invalid() || now_front == front_hwnd {
+                        return false;
                     }
-                }
-                if Instant::now() >= deadline {
-                    return Err("effect_unknown".into());
-                }
-                super::interrupt::pause(drive_readback::QUIT_POLL_STEP);
-                super::interrupt::check()?;
-            }
+                    let owner_pid = probe::owner_of(now_front).0;
+                    let in_scope = target.map_or_else(
+                        || in_scope_for(now_front, spec),
+                        |t| owned_by(now_front, t) && in_scope_for(now_front, spec),
+                    );
+                    let modal_candidate = in_scope && probe::is_visible_modal_candidate(now_front);
+                    let class = probe::class_name(now_front);
+                    is_newly_shown_same_pid_modal(
+                        now_raw,
+                        front_hwnd.0 as isize,
+                        owner_pid,
+                        pid,
+                        &pre_existing_windows,
+                        modal_candidate,
+                        &class,
+                    )
+                },
+                Instant::now,
+                super::interrupt::pause,
+                super::interrupt::check,
+            )?;
+            self.quit_outcome = Some(outcome);
+            return Ok("hid-events");
         }
         if let Some((typed, snapshot)) = drive_text_check {
             self.drive_type_verified = super::review::verify_drive_type_readback(&typed, snapshot);
@@ -1031,16 +1334,40 @@ impl Input for WinInput {
     fn open_app(&mut self, name: &str) -> Result<(), String> {
         self.posted_at = None;
         self.posted_via = None;
+        self.quit_outcome = None;
+        self.opened_bundle = None;
         self.activated = None;
+        let started = Instant::now();
         let display_spec = self.display_filter.resolve();
-        self.activated = super::launch::activate(name, self.supports_open_app(), display_spec.as_deref())?;
-        self.posted_at = Some(Instant::now());
-        self.posted_via = Some("workspace");
+        let outcome = super::launch::activate(
+            name,
+            self.supports_open_app(),
+            display_spec.as_deref(),
+            self.last_opened_exe.as_deref(),
+        )?;
+        self.activated = outcome.activation;
+        self.opened_bundle = outcome.opened_bundle;
+        self.apply_last_browser_update(outcome.last_browser_update);
+        self.posted_at = Some(started);
+        self.posted_via = Some(match outcome.kind {
+            super::launch::OpenKind::App => "workspace:app",
+            super::launch::OpenKind::Url => "workspace:url",
+            super::launch::OpenKind::Draft => "workspace:draft",
+            super::launch::OpenKind::Folder => "workspace:folder",
+        });
         Ok(())
     }
 
     fn open_state(&self) -> &'static str {
         self.activated.as_ref().map_or("unknown", |a| a.state())
+    }
+
+    fn set_task_id(&mut self, task_id: Option<&str>) {
+        let next = task_id.map(str::to_owned);
+        if self.active_task_id != next {
+            self.active_task_id = next;
+            self.last_opened_exe = None;
+        }
     }
 
     fn screen_background(&self) -> bool {
@@ -1059,6 +1386,7 @@ impl Input for WinInput {
     ) -> Result<&'static str, String> {
         self.posted_at = None;
         self.posted_via = None;
+        self.quit_outcome = None;
         if let (Mode::Background, Some(target)) = (mode, target) {
             let display_spec = self.display_filter.resolve();
             let res = background(
@@ -1161,11 +1489,11 @@ impl Input for WinInput {
     }
 
     fn release_all(&mut self) -> Result<Vec<String>, String> {
-        self.release_with(keys::release_records)
+        self.release_with(keys::release_records_with_scan)
     }
 
     fn let_go(&mut self) -> Result<Vec<String>, String> {
-        self.release_with(keys::let_go_records)
+        self.release_with(keys::let_go_records_with_scan)
     }
 
     fn take_posted_at(&mut self) -> Option<Instant> {
@@ -1176,18 +1504,82 @@ impl Input for WinInput {
         self.posted_via.take()
     }
 
+    fn take_opened_bundle(&mut self) -> Option<String> {
+        self.opened_bundle.take()
+    }
+
     fn take_drive_type_verified(&mut self) -> bool {
         std::mem::take(&mut self.drive_type_verified)
+    }
+
+    fn take_quit_outcome(&mut self) -> Option<&'static str> {
+        self.quit_outcome.take()
     }
 
     fn last_background_target(&self) -> Option<(String, String)> {
         self.last_bg_target.clone()
     }
+
+    fn hits_blocking_own_window(&self, events: &[PlannedEvent]) -> bool {
+        let Ok(cursor) = physical_cursor() else {
+            return false;
+        };
+        let (points, segments) = drive_pointer_geometry(events, cursor, has_held_mouse_button(&self.held));
+        if points.is_empty() && segments.is_empty() {
+            return false;
+        }
+        let display_spec = self.display_filter.resolve();
+        let spec = display_spec.as_deref();
+        if let Some(spec) = spec
+            && points
+                .iter()
+                .any(|&p| selected_monitor_for(HWND::default(), Some(p), Some(spec)).is_none())
+        {
+            return false;
+        }
+        if monitor::hits_blocking_own_overlay(&points, &segments) {
+            return true;
+        }
+        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
+        for &pt in &points {
+            // SAFETY: read-only window hit-test and root-ancestor query.
+            let h = unsafe { WindowFromPhysicalPoint(pt) };
+            if h.0.is_null() {
+                continue;
+            }
+            let root = unsafe { GetAncestor(h, GA_ROOT) };
+            if root.0.is_null() {
+                continue;
+            }
+            if is_blocking_own_window_hit(
+                is_own_window_hwnd(h),
+                monitor::is_pass_through_overlay_hwnd(root.0 as isize),
+            ) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
-type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>) -> Vec<keys::Record>;
+type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>, &dyn Fn(u16) -> u16) -> Vec<keys::Record>;
 
 impl WinInput {
+    fn apply_last_browser_update(&mut self, update: super::launch::LastBrowserUpdate) {
+        match update {
+            super::launch::LastBrowserUpdate::Keep => {}
+            super::launch::LastBrowserUpdate::Set(path) => {
+                // Only an active task remembers its last opened app (1:1 with macOS `taskOpens?.lastApp`).
+                if self.active_task_id.is_some() {
+                    self.last_opened_exe = Some(path);
+                } else {
+                    self.last_opened_exe = None;
+                }
+            }
+            super::launch::LastBrowserUpdate::Clear => self.last_opened_exe = None,
+        }
+    }
+
     fn record_background_target(&mut self, pid: u32) {
         self.last_bg_target = probe::image_path(pid).and_then(|path| {
             let file = std::path::Path::new(&path).file_name()?.to_string_lossy().into_owned();
@@ -1275,6 +1667,7 @@ impl WinInput {
     }
 
     fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
+        self.quit_outcome = None;
         if super::interrupt::token_stopped() {
             // The independent release path owns the accepted records.
             let mut names = self.held.names();
@@ -1296,14 +1689,51 @@ impl WinInput {
             return Ok(bg_released);
         }
         let mut names = self.held.names();
+        let held_mouse = has_held_mouse_button(&self.held);
+        let let_go_pts: Vec<POINT> = if held_mouse {
+            let mut pts = Vec::new();
+            if let Ok(_phys) = Physical::enter()
+                && let Ok(cur) = physical_cursor()
+            {
+                pts.push(cur);
+            }
+            for ev in self.held.let_go_events() {
+                if let PlannedEvent::MouseMove { x, y } = ev {
+                    pts.push(POINT {
+                        x: x.floor() as i32,
+                        y: y.floor() as i32,
+                    });
+                }
+            }
+            pts
+        } else {
+            Vec::new()
+        };
         let (screen, front_layout) = screen_and_layout();
         let layout = self.held_layout.for_release(front_layout);
-        let records = records_for(&self.held, screen, &layout_fn(layout));
+        let records = records_for(&self.held, screen, &layout_fn(layout), &scan_fn(layout));
         // Forget them either way: retrying a blocked release would only repeat.
         self.held.clear();
+        // Best-effort pass-through so releasing a held mouse button (`release all` / `let_go`)
+        // under Island or Corner Answer reaches the underlying window without blocking release.
+        let mut release_pass_through = if !let_go_pts.is_empty() {
+            monitor::OwnOverlayPassThroughGuard::acquire_for_points(&let_go_pts, &[], 25).ok()
+        } else {
+            None
+        };
         // Release unconditionally (1:1 with macOS #699 Executor.releaseAll):
         // never block key-up/button-up on desktop_guard.
-        if super::interrupt::send(&records, self.swapped, send_release_raw) < records.len() {
+        let sent = super::interrupt::send(&records, self.swapped, send_release_raw);
+        if sent > 0
+            && records[..sent.min(records.len())]
+                .iter()
+                .any(|r| matches!(r, Record::Mouse { .. }))
+            && let Some(guard) = release_pass_through.as_mut()
+        {
+            guard.mark_posted();
+        }
+        drop(release_pass_through);
+        if sent < records.len() {
             if super::interrupt::token_stopped() {
                 for n in bg_released {
                     if !names.contains(&n) {
@@ -1326,9 +1756,136 @@ impl WinInput {
     }
 }
 
+/// Pure classifier deciding whether a foreground HWND observed during quit
+/// settle is a **newly shown** visible same-PID confirmation modal inside the
+/// shared display (excluding pre-existing sibling windows, off-display windows,
+/// and auxiliary IME tool overlays).
+fn is_newly_shown_same_pid_modal(
+    now_front: isize,
+    front_hwnd: isize,
+    owner_pid: u32,
+    target_pid: u32,
+    pre_existing_visible: &std::collections::HashSet<isize>,
+    in_scope: bool,
+    class_name: &str,
+) -> bool {
+    now_front != 0
+        && now_front != front_hwnd
+        && owner_pid == target_pid
+        && !pre_existing_visible.contains(&now_front)
+        && in_scope
+        && !winlist::IME_TOOL_OVERLAY_CLASSES.contains(&class_name)
+}
+
+/// Poll after a foreground Drive quit chord (`Alt+F4`) to distinguish:
+/// - `"exited"`: target process exited or original window closed/hid;
+/// - `"dialog_shown"`: a new visible same-PID confirmation modal took foreground
+///   focus while the original window remains open and visible;
+/// - `Err("stale_context: ...")`: user input arrived during settle;
+/// - `Err("effect_unknown")`: settle deadline elapsed with neither exit nor modal.
+#[allow(clippy::too_many_arguments)]
+fn settle_quit_outcome(
+    timeout: Duration,
+    modal_early_detect: Duration,
+    poll_step: Duration,
+    mut user_input_changed: impl FnMut() -> bool,
+    mut is_closed: impl FnMut() -> bool,
+    mut is_same_pid_modal_visible: impl FnMut() -> bool,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+    mut check_interrupt: impl FnMut() -> Result<(), String>,
+) -> Result<&'static str, String> {
+    let started = now();
+    let deadline = started + timeout;
+    let mut modal_hits = 0usize;
+    loop {
+        if user_input_changed() {
+            return Err("stale_context: user input during quit settle".into());
+        }
+        if is_closed() {
+            return Ok("exited");
+        }
+        let elapsed = now().saturating_duration_since(started);
+        if elapsed >= modal_early_detect {
+            if is_same_pid_modal_visible() {
+                modal_hits += 1;
+                if modal_hits >= 2 {
+                    // Re-check closure to avoid misclassifying a close-to-sibling race as a modal.
+                    return Ok(if is_closed() { "exited" } else { "dialog_shown" });
+                }
+            } else {
+                modal_hits = 0;
+            }
+        }
+        if now() >= deadline {
+            return Err("effect_unknown".into());
+        }
+        sleep(poll_step);
+        check_interrupt()?;
+    }
+}
+
 #[cfg(test)]
 mod motion_tests {
     use super::*;
+
+    #[test]
+    fn drive_pointer_geometry_covers_clicks_crossings_split_drags_and_release() {
+        use freefall_client_core::lines::Button;
+
+        let start = POINT { x: 200, y: 40 };
+
+        // Regular click
+        let click = [
+            PlannedEvent::MouseMove { x: 600.0, y: 40.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        let (pts, segs) = drive_pointer_geometry(&click, start, false);
+        assert!(pts.contains(&POINT { x: 600, y: 40 }));
+        assert!(segs.is_empty());
+
+        // 2-point drag crossing an overlay between endpoints
+        let drag = [
+            PlannedEvent::MouseMove { x: 200.0, y: 40.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseMove { x: 950.0, y: 40.0 },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        let (_, drag_segs) = drive_pointer_geometry(&drag, start, false);
+        assert_eq!(drag_segs, vec![(POINT { x: 200, y: 40 }, POINT { x: 950, y: 40 })]);
+
+        // Split drag: `hold mouse` already active, then `move 950 40` crosses overlay
+        let split_move = [PlannedEvent::MouseMove { x: 950.0, y: 40.0 }];
+        let (split_pts, split_segs) = drive_pointer_geometry(&split_move, start, true);
+        assert_eq!(split_pts, vec![POINT { x: 200, y: 40 }, POINT { x: 950, y: 40 }]);
+        assert_eq!(split_segs, vec![(POINT { x: 200, y: 40 }, POINT { x: 950, y: 40 })]);
+
+        // Standalone `release mouse` captures current cursor
+        let release = [PlannedEvent::MouseUp { button: Button::Left }];
+        let (rel_pts, rel_segs) = drive_pointer_geometry(&release, POINT { x: 600, y: 40 }, true);
+        assert_eq!(rel_pts, vec![POINT { x: 600, y: 40 }]);
+        assert!(rel_segs.is_empty());
+    }
+
+    #[test]
+    fn task_scoped_last_opened_exe_survives_release_and_let_go_until_task_changes() {
+        let mut input = WinInput {
+            active_task_id: Some("t1".into()),
+            last_opened_exe: Some(r"C:\Program Files\SampleBrowser\sbrowser.exe".into()),
+            ..WinInput::default()
+        };
+        // Mid-task `release_all` and recoverable `let_go` preserve the current task's opened browser.
+        assert_eq!(input.release_all(), Ok(Vec::new()));
+        assert_eq!(input.let_go(), Ok(Vec::new()));
+        assert_eq!(
+            input.last_opened_exe.as_deref(),
+            Some(r"C:\Program Files\SampleBrowser\sbrowser.exe")
+        );
+        // Task end / task switch via `set_task_id` clears `last_opened_exe` (1:1 with macOS `activeTaskID`).
+        input.set_task_id(None);
+        assert_eq!(input.last_opened_exe, None);
+    }
 
     #[test]
     fn is_drag_sequence_distinguishes_drags_from_clicks() {
@@ -1683,5 +2240,343 @@ mod motion_tests {
         assert_eq!(result, Ok("hid-events"));
         let actual = physical_cursor().unwrap();
         assert_eq!((actual.x, actual.y), (point.x, point.y));
+    }
+
+    #[test]
+    fn last_opened_exe_is_scoped_to_active_task_and_survives_mid_task_let_go() {
+        use crate::win::launch::LastBrowserUpdate;
+
+        let mut input = WinInput::default();
+        // Direct command outside any active task must not retain `last_opened_exe`.
+        input.apply_last_browser_update(LastBrowserUpdate::Set(r"C:\Program Files\Browser\browser.exe".into()));
+        assert_eq!(input.last_opened_exe, None);
+
+        // Entering an active task allows remembering the opened browser.
+        input.set_task_id(Some("t1"));
+        input.apply_last_browser_update(LastBrowserUpdate::Set(r"C:\Program Files\Browser\browser.exe".into()));
+        assert_eq!(
+            input.last_opened_exe.as_deref(),
+            Some(r"C:\Program Files\Browser\browser.exe")
+        );
+
+        // Mid-task recoverable error / confirmation pause (`let_go`) must preserve `last_opened_exe`.
+        let _ = input.let_go();
+        assert_eq!(
+            input.last_opened_exe.as_deref(),
+            Some(r"C:\Program Files\Browser\browser.exe")
+        );
+
+        // Repeated identical `set_task_id("t1")` preserves state; switching task or ending clears it.
+        input.set_task_id(Some("t1"));
+        assert_eq!(
+            input.last_opened_exe.as_deref(),
+            Some(r"C:\Program Files\Browser\browser.exe")
+        );
+        input.set_task_id(Some("t2"));
+        assert_eq!(input.last_opened_exe, None);
+        input.apply_last_browser_update(LastBrowserUpdate::Set(r"C:\Program Files\Browser\browser.exe".into()));
+        input.set_task_id(None);
+        assert_eq!(input.last_opened_exe, None);
+    }
+
+    #[test]
+    fn transient_null_foreground_for_keys_recovers_within_15ms_budget() {
+        use std::cell::Cell;
+
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let mut sleeps = Vec::new();
+        let (hwnd, retried) = resolve_foreground_for_keys(
+            super::super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+            super::super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+            || {
+                if clock.get().saturating_duration_since(base) >= Duration::from_millis(10) {
+                    42isize
+                } else {
+                    0isize
+                }
+            },
+            |&h| h != 0,
+            || false,
+            || clock.get(),
+            |d| {
+                sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+        );
+        assert_eq!((hwnd, retried), (42isize, true));
+        assert_eq!(sleeps, vec![Duration::from_millis(5), Duration::from_millis(5)]);
+    }
+
+    #[test]
+    fn persistent_null_foreground_for_keys_fails_after_15ms_budget() {
+        use std::cell::Cell;
+
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let mut sleeps = Vec::new();
+        let (hwnd, retried) = resolve_foreground_for_keys(
+            super::super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+            super::super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+            || 0isize,
+            |&h| h != 0,
+            || false,
+            || clock.get(),
+            |d| {
+                sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+        );
+        assert_eq!((hwnd, retried), (0isize, true));
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+            ]
+        );
+    }
+
+    #[test]
+    fn non_null_foreground_for_keys_never_retries_or_sleeps() {
+        let mut sleeps = 0usize;
+        let (hwnd, retried) = resolve_foreground_for_keys(
+            super::super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+            super::super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+            || 99isize,
+            |&h| h != 0,
+            || false,
+            Instant::now,
+            |_| sleeps += 1,
+        );
+        assert_eq!((hwnd, retried), (99isize, false));
+        assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn transient_null_foreground_for_keys_aborts_when_token_stopped() {
+        let mut sleeps = 0usize;
+        let (hwnd, retried) = resolve_foreground_for_keys(
+            super::super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+            super::super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+            || 0isize,
+            |&h| h != 0,
+            || true,
+            Instant::now,
+            |_| sleeps += 1,
+        );
+        assert_eq!((hwnd, retried), (0isize, false));
+        assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn is_own_window_pid_matches_self_and_stardive_desktop_exe() {
+        assert!(!is_own_window_pid(0, 1234, None));
+        assert!(is_own_window_pid(1234, 1234, None));
+        assert!(is_own_window_pid(1234, 1234, Some(r"C:\Windows\notepad.exe")));
+        assert!(is_own_window_pid(
+            5678,
+            1234,
+            Some(r"C:\Program Files\StarDive\StarDiveDesktop.exe")
+        ));
+        assert!(is_own_window_pid(5678, 1234, Some(r"D:\app\stardivedesktop.exe")));
+        assert!(!is_own_window_pid(5678, 1234, Some(r"C:\fake\notstardivedesktop.exe")));
+        assert!(!is_own_window_pid(5678, 1234, Some(r"C:\Windows\notepad.exe")));
+        assert!(!is_own_window_pid(5678, 1234, None));
+    }
+
+    #[test]
+    fn require_drive_on_target_preserves_own_floating_window_for_pointer_and_keeps_keyboard_plain() {
+        use freefall_client_core::backend::OFF_TARGET_OWN_FLOATING_WINDOW;
+        use freefall_client_core::lines::Button;
+
+        let hit_own = |_x: f64, _y: f64| Err(OFF_TARGET_OWN_FLOATING_WINDOW.into());
+        let hit_plain = |_x: f64, _y: f64| Err("off_target_window: hit".into());
+
+        // Move hitting own window preserves OFF_TARGET_OWN_FLOATING_WINDOW.
+        let move_ev = [PlannedEvent::MouseMove { x: 100.0, y: 20.0 }];
+        assert_eq!(
+            require_drive_on_target(&move_ev, (0.0, 0.0), &hit_own, true),
+            Err(OFF_TARGET_OWN_FLOATING_WINDOW.into())
+        );
+
+        // Scroll hitting own window preserves OFF_TARGET_OWN_FLOATING_WINDOW.
+        let scroll_ev = [PlannedEvent::Scroll { dx: 0, dy: -3 }];
+        assert_eq!(
+            require_drive_on_target(&scroll_ev, (100.0, 20.0), &hit_own, true),
+            Err(OFF_TARGET_OWN_FLOATING_WINDOW.into())
+        );
+
+        // Drag whose start is valid and drop endpoint hits own window preserves sentinel.
+        let drag_ev = [
+            PlannedEvent::MouseMove { x: 50.0, y: 50.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseMove { x: 200.0, y: 20.0 },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        let drop_hits_own = |x: f64, y: f64| {
+            if (x - 200.0).abs() < 1.0 && (y - 20.0).abs() < 1.0 {
+                Err(OFF_TARGET_OWN_FLOATING_WINDOW.into())
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(
+            require_drive_on_target(&drag_ev, (0.0, 0.0), &drop_hits_own, true),
+            Err(OFF_TARGET_OWN_FLOATING_WINDOW.into())
+        );
+
+        // Unshared display hit stays plain off_target_window: hit (never own_floating_window).
+        assert_eq!(
+            require_drive_on_target(&move_ev, (0.0, 0.0), &hit_plain, true),
+            Err("off_target_window: hit".into())
+        );
+
+        // Keyboard out-of-scope refusal never inherits own_floating_window.
+        let key_ev = [PlannedEvent::KeyDown { key: "a".into() }];
+        assert_eq!(
+            require_drive_on_target(&key_ev, (0.0, 0.0), &hit_own, false),
+            Err("off_target_window: the foreground window is outside the shared screen".into())
+        );
+    }
+
+    #[test]
+    fn blocking_own_window_hit_exempts_registered_pass_through_overlays() {
+        // Third-party window: never blocking own window.
+        assert!(!is_blocking_own_window_hit(false, false));
+        assert!(!is_blocking_own_window_hit(false, true));
+        // Registered non-dragging floating Island/Answer: NOT blocking (click-through stays active).
+        assert!(!is_blocking_own_window_hit(true, true));
+        // Non-pass-through StarDive window (Settings/History): blocking.
+        assert!(is_blocking_own_window_hit(true, false));
+    }
+
+    #[test]
+    fn settle_quit_outcome_reports_dialog_shown_on_visible_same_pid_modal() {
+        use std::cell::Cell;
+        let base = Instant::now();
+        let elapsed_ms = Cell::new(0u64);
+        let out = settle_quit_outcome(
+            Duration::from_millis(4000),
+            Duration::from_millis(120),
+            Duration::from_millis(40),
+            || false,
+            || false,
+            || elapsed_ms.get() >= 160,
+            || base + Duration::from_millis(elapsed_ms.get()),
+            |d| elapsed_ms.set(elapsed_ms.get() + d.as_millis() as u64),
+            || Ok(()),
+        );
+        assert_eq!(out, Ok("dialog_shown"));
+        assert_eq!(
+            elapsed_ms.get(),
+            200,
+            "must require two consecutive modal polls before returning dialog_shown"
+        );
+
+        // Single-poll transient splash window must not falsely trigger dialog_shown.
+        let flash_ms = Cell::new(0u64);
+        let flash_out = settle_quit_outcome(
+            Duration::from_millis(280),
+            Duration::from_millis(120),
+            Duration::from_millis(40),
+            || false,
+            || false,
+            || flash_ms.get() == 160,
+            || base + Duration::from_millis(flash_ms.get()),
+            |d| flash_ms.set(flash_ms.get() + d.as_millis() as u64),
+            || Ok(()),
+        );
+        assert_eq!(flash_out, Err("effect_unknown".into()));
+    }
+
+    #[test]
+    fn settle_quit_outcome_prefers_exited_on_close_race_and_keeps_effect_unknown_on_timeout() {
+        use std::cell::Cell;
+        let base = Instant::now();
+        let elapsed_ms = Cell::new(0u64);
+        let closed_checks = Cell::new(0usize);
+        let race = settle_quit_outcome(
+            Duration::from_millis(4000),
+            Duration::from_millis(120),
+            Duration::from_millis(40),
+            || false,
+            || {
+                let n = closed_checks.get() + 1;
+                closed_checks.set(n);
+                // First two polls after 120ms see window open, re-check on second modal hit sees it closed.
+                elapsed_ms.get() >= 160 && n >= 6
+            },
+            || elapsed_ms.get() >= 120,
+            || base + Duration::from_millis(elapsed_ms.get()),
+            |d| elapsed_ms.set(elapsed_ms.get() + d.as_millis() as u64),
+            || Ok(()),
+        );
+        assert_eq!(race, Ok("exited"));
+
+        // Timeout with neither close nor modal must still fail with `effect_unknown`.
+        let t_ms = Cell::new(0u64);
+        let timeout_out = settle_quit_outcome(
+            Duration::from_millis(120),
+            Duration::from_millis(40),
+            Duration::from_millis(40),
+            || false,
+            || false,
+            || false,
+            || base + Duration::from_millis(t_ms.get()),
+            |d| t_ms.set(t_ms.get() + d.as_millis() as u64),
+            || Ok(()),
+        );
+        assert_eq!(timeout_out, Err("effect_unknown".into()));
+
+        // User input during quit settle must still abort with stale_context.
+        let u_ms = Cell::new(0u64);
+        let user_out = settle_quit_outcome(
+            Duration::from_millis(400),
+            Duration::from_millis(120),
+            Duration::from_millis(40),
+            || u_ms.get() >= 40,
+            || false,
+            || false,
+            || base + Duration::from_millis(u_ms.get()),
+            |d| u_ms.set(u_ms.get() + d.as_millis() as u64),
+            || Ok(()),
+        );
+        assert_eq!(user_out, Err("stale_context: user input during quit settle".into()));
+    }
+
+    #[test]
+    fn newly_shown_modal_classifier_rejects_preexisting_offdisplay_and_ime_windows() {
+        let mut pre = std::collections::HashSet::new();
+        pre.insert(100isize);
+        pre.insert(200isize); // Pre-existing sibling window of the same PID.
+
+        // Newly shown visible same-PID modal in shared display -> accepted.
+        assert!(is_newly_shown_same_pid_modal(300, 100, 42, 42, &pre, true, "#32770"));
+        // Pre-existing sibling window of the same PID -> rejected.
+        assert!(!is_newly_shown_same_pid_modal(
+            200,
+            100,
+            42,
+            42,
+            &pre,
+            true,
+            "Chrome_WidgetWin_1"
+        ));
+        // Off shared display -> rejected.
+        assert!(!is_newly_shown_same_pid_modal(300, 100, 42, 42, &pre, false, "#32770"));
+        // Auxiliary IME overlay -> rejected.
+        assert!(!is_newly_shown_same_pid_modal(
+            300,
+            100,
+            42,
+            42,
+            &pre,
+            true,
+            "MSCTFIME UI"
+        ));
+        // Different PID -> rejected.
+        assert!(!is_newly_shown_same_pid_modal(300, 100, 99, 42, &pre, true, "#32770"));
     }
 }

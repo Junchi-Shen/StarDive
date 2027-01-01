@@ -5,7 +5,7 @@ const panel = action => invoke("panel", {action});
 const request = (op, options = {}) => invoke("request", {req: sessionOptions(options,op)});
 const continuous=p=>p.speech==="raixis-live";
 // Only the playback switch crosses into the native live player. Voice names and rates stay local.
-function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,externalControl,endpointIntegrityHMAC,...options},op) {
+function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,externalControl,endpointIntegrityHMAC,pointer,pointer_visual,...options},op) {
   if(op==="task")options.confirmTimeout=confirmTimeout;
   if(op==="live")options.read=!official&&read===true;
   if(externalControl===true)options.externalControl=true;
@@ -176,7 +176,7 @@ let official=true;
 const voiceSectionTitle=()=>official?"账号与语音":"模型与语音";
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
-  confirmRisky:true,confirmTimeout:3,externalControl:false,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},endpointIntegrityHMAC:"",uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
+  confirmRisky:true,confirmTimeout:3,externalControl:false,pace:1,tolerance:"standard",pointer:false,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},endpointIntegrityHMAC:"",uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
 let endpointTamperNotice=false;
 let endpointSealError="";
 let endpointSealChain=Promise.resolve();
@@ -265,6 +265,8 @@ function prefs(raw) {
     p.target="pointer";
     p.label=defaults.label;
   }
+  p.pointer=false;
+  delete p.pointer_visual;
   p.read=p.read===true;
   p.externalControl=saved.externalControl===true;
   p.dailyUpdates=p.dailyUpdates===true;
@@ -1096,9 +1098,12 @@ function settings(){
      || (legacyPrefs.speech && legacyPrefs.speech!==p.speech)
      || ("scope" in legacyPrefs && legacyPrefs.scope!==p.scope)
      || (official && (legacyPrefs.read || legacyPrefs.overlayVisible || legacyPrefs.speechLanguage))
+     || Boolean(legacyPrefs.pointer)
+     || "pointer_visual" in legacyPrefs
      || "gatewaySpeak" in legacyPrefs){
     delete legacyPrefs.gatewaySpeak;
-    save({...legacyPrefs,scope:p.scope,target:p.target,label:p.label,provider:p.provider,speech:p.speech,read:p.read,overlayVisible:p.overlayVisible,speechLanguage:p.speechLanguage});
+    delete legacyPrefs.pointer_visual;
+    save({...legacyPrefs,scope:p.scope,target:p.target,label:p.label,provider:p.provider,speech:p.speech,read:p.read,overlayVisible:p.overlayVisible,speechLanguage:p.speechLanguage,pointer:p.pointer});
   }
   const symbols={
     mic:"M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8",
@@ -1734,7 +1739,7 @@ function settings(){
       $("launchNote").textContent=String(e||"无法更改登录启动设置。");
     }
   };
-  for (const id of ["pace","read","pointer","tolerance","speaker","micDevice","speechLanguage"]){
+  for (const id of ["pace","read","tolerance","speaker","micDevice","speechLanguage"]){
     const el=$(id), key=el.type==="checkbox"?"checked":"value";
     el[key]=p[id]; el.onchange=async()=>{
       voiceCtrl.stop();
@@ -3723,7 +3728,7 @@ function island(){
     lastLiveStream=id;lastLiveGen=gen;
     startLog("session_start");
     const current=()=>gen===generation&&live===call;
-    let submitted=false;
+    let submitted=false,silentQuitting=false;
     let reply="",receivedFinalAnswer=false,liveTerminalError=null;
     const mut_native = { active: false, hasRealStream: false, unlisten: null, stopping: null };
     let micProfile;
@@ -3795,7 +3800,7 @@ function island(){
       $("keyboard").disabled=(busy&&!connected)||Boolean(call.working||call.planning);
       $("mic").classList.toggle("listening",connected&&!muted&&!call.pendingAudio);
     }
-    function stopMicCapture(){
+    function stopMicCapture(silent=false){
       stopAudioWatchdog();
       sustainedVoiceFrames=0;
       mut_native.unlisten?.();mut_native.unlisten=null;
@@ -3804,7 +3809,7 @@ function island(){
         mut_native.active=false;
         // Pause and resume share a stream id. A late close must not stop the new capture.
         mut_native.stopping=Promise.resolve(invoke("native_mic_stop",{stream:id})).then(()=>true,()=>{
-          if(current())panel("stop");
+          if(!silent&&current())panel("stop");
           return false;
         });
       }
@@ -3815,7 +3820,7 @@ function island(){
       }
       signal?.close();signal=null;
       // A cancelled permission request can finish after another call starts.
-      if(live===call)voiceSignal("idle");
+      if(!silent&&live===call)voiceSignal("idle");
     }
     async function attachMicCapture(){
       if(mut_native.stopping){
@@ -4007,25 +4012,26 @@ function island(){
       });
     }
     const call={id,close,gateway,toggleMute,syncPlayback,rescheduleIdlePause:()=>scheduleIdlePause(true),muted:false,pausedByIdleSilence:false};
-    function close(finished=false){
+    function close(finished=false,silent=false){
       try{
         clearIdlePauseTimer();
         connected=false;muted=false;
         if(activeLiveReceive===receive)activeLiveReceive=null;
-        stopMicCapture();
+        stopMicCapture(silent);
         if(live!==call)return;
         call.closing=true;call.connected=false;call.working=false;call.planning=false;call.hearing=false;call.muted=false;call.pausedByIdleSilence=false;call.pendingAudio=null;
-        if(!finished||corner?.kind!=="reply"||!corner.options?.length)clearChoices();
+        if(!silent&&(!finished||corner?.kind!=="reply"||!corner.options?.length))clearChoices();
         stopSpeech();reply="";flush();
         if(ctx&&ctx.state!=="closed")ctx.close();
-        $("mic").classList.remove("listening");
+        if(!silent)$("mic").classList.remove("listening");
       }finally{
         if(live===call){
           call.closing=true;call.connected=false;call.working=false;call.planning=false;call.hearing=false;call.muted=false;call.pausedByIdleSilence=false;call.pendingAudio=null;
-          if(!submitted||finished){live=null;state(false);}
+          if(silent){live=null;}
+          else if(!submitted||finished){live=null;state(false);}
           else{$("mic").disabled=true;}
         }
-        syncTaskTokenLimitBusy();
+        if(!silent)syncTaskTokenLimitBusy();
       }
     }
     function finishGatewayTurn(turnState){
@@ -4238,7 +4244,9 @@ function island(){
       submitted=true;
       const end=await request("live",{...p,micProfile,stream:id,journalId});
       lastLiveStream="";
-      if(current()){
+      if(end?.app_quit){
+        silentQuitting=true;
+      }else if(current()){
         if(end?.stopped){
           listeningPaused=true;
           view?.render();
@@ -4289,8 +4297,8 @@ function island(){
       }
     }
     finally{
-      close(true);
-      if(submitted)localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
+      close(true,silentQuitting);
+      if(submitted&&!silentQuitting)localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
     }
   }
   addEventListener("storage",e=>{
@@ -4411,7 +4419,7 @@ function island(){
     liveConfirmationNote=false;
     stopSpeech();input.blur?.();
     state(true);edit(false);say("正在理解","","thinking");panel("clear");
-    let submitted=false;
+    let submitted=false,silentQuitting=false;
     taskProgressAnswer="";taskProgressRevision=0;taskTerminalError=null;lastTaskJournalId="";lastLiveStream="";
     try{
       startLog("submitted",originDraftId||draftId);draftId="";
@@ -4421,6 +4429,10 @@ function island(){
       submitted=true;
       const answer=await request("task",taskReq);
       lastTaskJournalId="";
+      if(answer?.app_quit){
+        silentQuitting=true;
+        return true;
+      }
       if(gen!==generation)return true;
       lastFailedTask="";
       if(answer?.stopped){
@@ -4484,8 +4496,10 @@ function island(){
     }
     finally{
       cancellingTask=false;
-      state(false);
-      if(submitted&&p.provider==="raixis")localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
+      if(!silentQuitting){
+        state(false);
+        if(submitted&&p.provider==="raixis")localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
+      }
     }
   }
   async function send(event){

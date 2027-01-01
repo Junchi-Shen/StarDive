@@ -56,6 +56,7 @@ VERBS = frozenset(
         "ui",
         "done",
         "answer",
+        "quit_self",
         "confirm_allow",
         "confirm_deny",
     }
@@ -337,6 +338,10 @@ def _parse_overlay_command(verb: str, rest: str, raw: str, *, allow_unclosed: bo
     # If x + w > 1000 or y + h > 1000 while w > x and h > y, normalize from corners to size.
     if (x + w > 1000 or y + h > 1000) and w > x and h > y:
         w, h = w - x, h - y
+    if x < 1000 and x + w > 1000:
+        w = max(1, 1000 - x)
+    if y < 1000 and y + h > 1000:
+        h = max(1, 1000 - y)
     return ActionCommand(verb, {"x": x, "y": y, "w": w, "h": h, "label": text, **opt}, raw=raw)
 
 
@@ -605,7 +610,7 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         ms = max(0, min(10_000, round(float(nums[0])))) if nums is not None else 300
         return ActionCommand("wait", {"ms": ms}, raw=raw)
 
-    if verb in ("clear", "confirm_allow", "confirm_deny"):
+    if verb in ("clear", "confirm_allow", "confirm_deny", "quit_self"):
         return ActionCommand(verb, {}, raw=raw) if not rest else None
 
     if verb == "inspect":

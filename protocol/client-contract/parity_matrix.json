@@ -6,16 +6,16 @@
       "id": "CAP-PROTO-01",
       "area": "protocol",
       "rule": "R-RCPT-01",
-      "summary": "Single terminal receipt (computer.command.results XOR computer.input.nack) with canonical error codes and zero-delivery observed.via='none'.",
+      "summary": "Single terminal receipt (computer.command.results XOR computer.input.nack) with canonical error codes, zero-delivery observed.via='none', and symmetric quit receipt semantics (exited / dialog_shown with collateral queue flush / unverified).",
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallClient/ClientSession.swift", "app/Sources/FreefallClient/Executor.swift"],
-        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift"]
+        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/QuitDialogAndHelperTests.swift"]
       },
       "windows": {
         "status": "implemented",
         "code": ["clients/core/src/session.rs", "clients/windows/src/win/input.rs"],
-        "tests": ["clients/core/tests/client_contract.rs"]
+        "tests": ["clients/core/tests/client_contract.rs", "clients/core/tests/session_fake.rs"]
       }
     },
     {
@@ -99,6 +99,42 @@
       }
     },
     {
+      "id": "CAP-PRIM-04",
+      "area": "primitives",
+      "rule": "R-PLAN-12",
+      "summary": "OS input synthesis fidelity (real hardware keycodes/scancodes via CGKeyCode on macOS and MapVirtualKeyExW/MapVirtualKeyW MAPVK_VK_TO_VSC + Set-1 fallback wScan on Windows while preserving KEYEVENTF_UNICODE UTF-16 wScan) and secret/PII-free platform-appropriate diagnostics (structured drive_keys/open_diag on Windows; sanitized diagnostic status logs on macOS).",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallClient/EventPoster.swift", "app/Sources/FreefallClient/KeyboardLayout.swift"],
+        "tests": ["app/Tests/FreefallClientTests/ClientTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows/src/keys.rs", "clients/windows/src/win/input.rs"],
+        "tests": ["clients/windows/src/keys.rs", "clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
+      "id": "CAP-OPEN-01",
+      "area": "primitives",
+      "rule": "R-OPEN-01",
+      "summary": "Symmetric multi-ID app (including macOS InfoPlist.strings and Windows MSIX AppxManifest.xml/mrm_pri2 multi-locale PRI display names + official AppExecutionAlias/App Paths alias stems), system default browser query, URL (http/https/mailto with Windows drive-path exemption and task-scoped last-opened browser routing), and localized folder open resolution from live OS metadata (Identity strictly outranks Localized, ties fail closed without guessing or falling through, Windows native open gated to Mode::Drive, zero hardcoded third-party brand aliases), plus Drive hidden/minimized window restoration with multi-display off_target_window pre-check and security-prompt yielding, with sanitized diagnostics. Live app open is standalone and requires fresh target evidence before follow-up input. No automatic retry on unknown effect.",
+      "brain": {
+        "code": ["src/freefall/live/agent.py", "src/freefall/live/qwen_direct.py"],
+        "tests": ["tests/test_stardive_open_app.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/OpenTarget.swift", "app/Sources/FreefallClient/ApplicationNames.swift", "app/Sources/FreefallClient/Executor.swift"],
+        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/OpenWindowRestoreTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows/src/catalog.rs", "clients/windows/src/win/catalog.rs", "clients/windows/src/win/launch.rs", "clients/windows/src/win/input.rs", "clients/core/src/backend.rs", "clients/core/src/session.rs"],
+        "tests": ["clients/windows/src/catalog.rs", "clients/windows/src/win/input.rs", "clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
       "id": "CAP-SAFE-01",
       "area": "safety",
       "rule": "R-G1-01",
@@ -118,11 +154,11 @@
       "id": "CAP-SAFE-02",
       "area": "safety",
       "rule": "R-G4-05",
-      "summary": "Gate 4 high-risk AX/UIA semantic review covering role/title/label/help/identifier(AutomationId), child icon label recovery, and risky top-level window title promotion.",
+      "summary": "Gate 4 high-risk AX/UIA semantic review covering role/title/label/help/identifier(AutomationId), child icon label recovery, risky top-level window title promotion, and symmetric minimal irreversible keyword convergence (exempting bare clear/reset/remove while guarding destructive compounds, power/account exit, financial/signing, and outbound send).",
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallClient/LocalAXGuard.swift"],
-        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
+        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/LocalAXGuardTests.swift", "app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
       },
       "windows": {
         "status": "implemented",
@@ -184,7 +220,7 @@
       "id": "CAP-SEC-01",
       "area": "security",
       "rule": "R-HOLD-08",
-      "summary": "Capture-time 0 ms pixel black-out masking for known-bounds focused/visible password fields (up to 6 visible PIDs) and 0 ms full-frame hold (2.0 s wire debounce) for missing bounds, uncertain focus, or uncheckable web views across full-screen and ROI/inspect capture.",
+      "summary": "Capture-time 0 ms pixel black-out masking for known-bounds focused/visible password fields (up to 6 visible PIDs, bounded single-flight 100 ms/80 ms focus probe, 1500-node/300 ms background scan, and 250 ms local-sample refresh without 30 FPS focus contention) and 0 ms full-frame hold (2.0 s wire debounce) for missing bounds, uncertain focus, or uncheckable web views across full-screen and ROI/inspect capture.",
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallClient/SecureFieldMask.swift", "app/Sources/FreefallClient/Capture.swift", "app/Sources/FreefallClient/ClientSession.swift"],
@@ -344,16 +380,16 @@
       "id": "CAP-UX-04",
       "area": "ux",
       "rule": "R-PROD-19",
-      "summary": "Draggable Agent Island with per-display persistence, center-top anchoring, live clamp, 8pt snap-back, double-click/menu reset, and symmetric Drive own-window safety.",
+      "summary": "Draggable Agent Island with per-display persistence, center-top anchoring, live clamp, 8pt snap-back, double-click/menu reset, and symmetric Drive mouse click-through underneath floating Agent Island & Corner Answer (preserving Gate 4 underlying-control review, active user-drag guard, takeover exemption, and non-pass-through own-window safety).",
       "macos": {
         "status": "implemented",
-        "code": ["app/Sources/FreefallApp/IslandPanel.swift", "app/Sources/FreefallClient/ClientSession.swift", "app/Sources/FreefallClient/Executor.swift"],
-        "tests": ["app/Tests/FreefallAppTests/IslandDragRepositionTests.swift", "app/Tests/FreefallClientTests/Phase2PrimitivesAndSafetyTests.swift"]
+        "code": ["app/Sources/FreefallApp/IslandPanel.swift", "app/Sources/FreefallApp/Surface/PinnedSurfacePanel.swift", "app/Sources/FreefallClient/OwnWindows.swift", "app/Sources/FreefallClient/AX.swift", "app/Sources/FreefallClient/LocalAXGuard.swift", "app/Sources/FreefallClient/ClientSession.swift", "app/Sources/FreefallClient/Executor.swift"],
+        "tests": ["app/Tests/FreefallAppTests/IslandDragRepositionTests.swift", "app/Tests/FreefallAppTests/FloatingScreenRecordingTests.swift", "app/Tests/FreefallClientTests/IslandClickThroughTests.swift", "app/Tests/FreefallClientTests/Phase2PrimitivesAndSafetyTests.swift"]
       },
       "windows": {
         "status": "implemented",
-        "code": ["clients/windows-app/src-tauri/src/main.rs", "clients/windows-app/src-tauri/src/island.rs", "clients/windows-app/ui/island.js"],
-        "tests": ["clients/windows-app/tests/answer.cjs", "tests/test_windows_parity_frontend_ux.py"]
+        "code": ["clients/core/src/backend.rs", "clients/core/src/session.rs", "clients/windows/src/win/monitor.rs", "clients/windows/src/win/input.rs", "clients/windows/src/win/ax_guard.rs", "clients/windows/src/win/ax.rs", "clients/windows-app/src-tauri/src/main.rs", "clients/windows-app/src-tauri/src/island.rs", "clients/windows-app/src-tauri/src/answer.rs", "clients/windows-app/ui/island.js"],
+        "tests": ["clients/core/tests/client_contract.rs", "clients/windows/src/win/monitor.rs", "clients/windows/src/win/input.rs", "clients/windows-app/tests/answer.cjs", "tests/test_windows_parity_frontend_ux.py"]
       }
     },
     {
@@ -370,6 +406,138 @@
         "status": "implemented",
         "code": ["clients/windows-app/src-tauri/src/session_host.rs", "src/freefall/server/windows_memory.py"],
         "tests": ["tests/test_brain_contract_deplatform.py", "tests/test_memory_protocol_convergence.py"]
+      }
+    },
+    {
+      "id": "CAP-UX-06",
+      "area": "ux",
+      "rule": "R-PROD-20",
+      "summary": "No unilateral animated custom pointer/cursor action-execution VFX (glass cursor, wake ribbon, click ripple) on either platform; static safety-preview/point indicators on macOS and #drawingOn screen annotations remain preserved.",
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallClient/UI/Overlay.swift",
+          "app/Sources/FreefallClient/UI/BuddyModel.swift",
+          "app/Sources/FreefallApp/SettingsView.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallClientTests/PointerDispatchTests.swift",
+          "app/Tests/FreefallClientTests/DrawClientTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/windows-app/src-tauri/src/session_host.rs",
+          "clients/windows-app/ui/app.js",
+          "clients/windows-app/ui/index.html"
+        ],
+        "tests": [
+          "clients/windows-app/tests/settings.cjs",
+          "tests/test_windows_parity_frontend_ux.py",
+          "tests/test_client_contract.py"
+        ]
+      }
+    },
+    {
+      "id": "CAP-UX-07",
+      "area": "ux",
+      "rule": "R-PROD-21",
+      "summary": "Persisted screen-recording visibility toggle (default ON) for floating Agent Island and top-right Corner Answer while keeping StarDive's own vision capture excluded from seeing them by default.",
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallApp/AppState.swift",
+          "app/Sources/FreefallApp/SettingsPanels.swift",
+          "app/Sources/FreefallApp/IslandPanel.swift",
+          "app/Sources/FreefallClient/Capture.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallAppTests/FloatingScreenRecordingTests.swift",
+          "app/Tests/FreefallAppTests/PopoverLayoutTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "platform_na",
+        "code": [
+          "clients/windows-app/src-tauri/src/main.rs",
+          "clients/windows/src/win/capture.rs"
+        ],
+        "tests": [
+          "clients/windows-app/src-tauri/src/main.rs"
+        ],
+        "reason": "Permanent platform scope decision (2026-12-31): Windows.Graphics.Capture CreateForMonitor lacks a per-stream application/window exclusion API (unlike macOS ScreenCaptureKit), and SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) is window-global across all capturers. Because Island and Corner Answer content is already recorded in logs, Windows permanently retains WDA_EXCLUDEFROMCAPTURE with no screen-recording visibility toggle so StarDive remains blind to its own floating UI and continues seeing real underlying controls; macOS retains its persisted toggle."
+      }
+    },
+    {
+      "id": "CAP-VISION-01",
+      "area": "protocol",
+      "rule": "R-TIME-11",
+      "summary": "StarDive 32x32-aligned cruise frame sizing (768-token budget matching tests/fixtures/tile_grid_parity.json for Brain passthrough_jpeg zero-reencode), nearest-integer full-screen frame.inspect rounding, Gate 3 cross-scale tile-aligned surface matching, and non-StarDive/STARDIVE_MAX_EDGE proportional preservation.",
+      "brain": {
+        "code": ["src/freefall/stardive/vision.py"],
+        "tests": ["tests/test_fastbrain_codec_ipc_fastpath.py", "tests/test_client_contract.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/Mapping.swift", "app/Sources/FreefallClient/Capture.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/MappingAndPlanTests.swift", "app/Tests/FreefallClientTests/StarDiveSamplingTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/core/src/tile_diff.rs", "clients/windows/src/frame.rs", "clients/windows/src/win/capture.rs", "clients/windows-app/src-tauri/src/session_host.rs"],
+        "tests": ["clients/core/src/tile_diff.rs", "clients/core/tests/client_contract.rs", "clients/windows/src/frame.rs", "clients/windows/src/win/capture.rs", "clients/windows-app/src-tauri/src/session_host.rs"]
+      }
+    },
+    {
+      "id": "CAP-QUIT-01",
+      "area": "ux",
+      "rule": "R-QUIT-01",
+      "summary": "Confirmed silent self-quit via quit_self and owner-gated app.quit: deterministic live-voice & typed self-quit interception, mandatory Corner Answer Dialogue Consent (zero buttons/countdown, 120 s TTL, 600 ms open-mic settle guard, final-ASR confirmation verification with late-transcript & stale-item filtering, frames_held audio-only confirm without screen upload) followed by immediate silent quit with fail-closed owner/proof/state/reason client gates and zero history pollution.",
+      "brain": {
+        "code": [
+          "src/freefall/server/app_quit.py",
+          "src/freefall/server/session.py",
+          "src/freefall/live/qwen_direct.py"
+        ],
+        "tests": [
+          "tests/test_self_quit.py",
+          "tests/test_protocol_spec.py",
+          "tests/test_client_contract.py"
+        ]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallCore/Protocol.swift",
+          "app/Sources/FreefallClient/ClientSession.swift",
+          "app/Sources/FreefallApp/AppState.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallCoreTests/ProtocolSpecTests.swift",
+          "app/Tests/FreefallClientTests/SelfQuitClientTests.swift",
+          "app/Tests/FreefallClientTests/ClientContractClientTests.swift",
+          "app/Tests/FreefallAppTests/SelfQuitTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/protocol/src/lib.rs",
+          "clients/protocol/src/brain.rs",
+          "clients/core/src/session.rs",
+          "clients/windows-app/src-tauri/src/answer.rs",
+          "clients/windows-app/src-tauri/src/session_host.rs",
+          "clients/windows-app/src-tauri/src/main.rs",
+          "clients/windows-app/ui/app.js"
+        ],
+        "tests": [
+          "clients/protocol/tests/spec.rs",
+          "clients/core/tests/client_contract.rs",
+          "clients/windows-app/src-tauri/src/session_host.rs",
+          "clients/windows-app/tests/compose.cjs",
+          "clients/windows-app/tests/gateway_live.cjs"
+        ]
       }
     }
   ]

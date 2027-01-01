@@ -10,10 +10,11 @@ use crate::drive_readback::{
 use freefall_client_core::privacy::TargetBinding;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use windows::Win32::{
-    Foundation::{HWND, POINT, RECT},
+    Foundation::{E_NOTIMPL, HWND, POINT, RECT, S_OK},
     Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
     System::{
         Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
@@ -22,16 +23,21 @@ use windows::Win32::{
     },
     UI::{
         Accessibility::{
-            CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationValuePattern,
-            TreeScope_Subtree, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-            UIA_IsPasswordPropertyId, UIA_TextPatternId, UIA_ValuePatternId,
+            CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
+            IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationValuePattern, TreeScope_Element,
+            TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_CONTROLTYPE_ID, UIA_ComboBoxControlTypeId,
+            UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_E_ELEMENTNOTAVAILABLE,
+            UIA_E_NOTSUPPORTED, UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_IsPasswordPropertyId,
+            UIA_NativeWindowHandlePropertyId, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId, UIA_TextControlTypeId,
+            UIA_TextPatternId, UIA_ValuePatternId, UIA_WindowControlTypeId,
         },
         WindowsAndMessaging::{
-            GA_ROOT, GUITHREADINFO, GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect,
-            GetWindowThreadProcessId, WindowFromPoint,
+            ES_PASSWORD, GA_ROOT, GUITHREADINFO, GWL_STYLE, GetAncestor, GetForegroundWindow, GetGUIThreadInfo,
+            GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, WindowFromPoint,
         },
     },
 };
+use windows::core::{HRESULT, Interface};
 
 type Job = Box<dyn FnOnce(&IUIAutomation) + Send>;
 fn worker(slot: &OnceLock<mpsc::SyncSender<Job>>) -> &mpsc::SyncSender<Job> {
@@ -267,6 +273,169 @@ enum FocusedPasswordCheck {
     Hold,
 }
 
+type SingleFlightJob<C> = Box<dyn FnOnce(&C) + Send>;
+
+/// Single-flight prober matching macOS `SecureFieldMask.Prober`: runs at most
+/// one probe at a time on a dedicated worker thread, never queues stale backlog
+/// behind a hung provider, and returns `None` immediately while busy.
+struct SingleFlightProber<C: 'static = ()> {
+    tx: mpsc::SyncSender<SingleFlightJob<C>>,
+    busy: Arc<AtomicBool>,
+    /// Per-scope 1-budget cooldown after a timeout (1:1 with macOS `SecureFieldMask.Prober.timedOut`).
+    timed_out: Mutex<Option<(u32, Instant)>>,
+}
+
+struct BusyGuard {
+    busy: Arc<AtomicBool>,
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.busy.store(false, Ordering::Release);
+    }
+}
+
+impl SingleFlightProber<()> {
+    #[cfg(test)]
+    fn new() -> Self {
+        Self::with_context("single-flight-test", || Some(()))
+    }
+}
+
+impl<C: 'static> SingleFlightProber<C> {
+    fn with_context(name: &str, init: impl FnOnce() -> Option<C> + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<SingleFlightJob<C>>(1);
+        let _ = std::thread::Builder::new().name(name.into()).spawn(move || {
+            let Some(ctx) = init() else { return };
+            for job in rx {
+                job(&ctx);
+            }
+        });
+        Self {
+            tx,
+            busy: Arc::new(AtomicBool::new(false)),
+            timed_out: Mutex::new(None),
+        }
+    }
+
+    fn run_scoped<R: Send + 'static>(
+        &self,
+        scope: Option<u32>,
+        budget: Duration,
+        work: impl FnOnce(&C) -> R + Send + 'static,
+    ) -> Option<R> {
+        if let Some(sc) = scope
+            && let Ok(guard) = self.timed_out.lock()
+            && let Some((prev_sc, until)) = *guard
+            && prev_sc == sc
+            && Instant::now() < until
+        {
+            return None;
+        }
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        let busy_flag = Arc::clone(&self.busy);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let send_res = self.tx.try_send(Box::new(move |ctx| {
+            let _guard = BusyGuard { busy: busy_flag };
+            let _ = reply_tx.send(work(ctx));
+        }));
+        if send_res.is_err() {
+            self.busy.store(false, Ordering::Release);
+            return None;
+        }
+        match reply_rx.recv_timeout(budget) {
+            Ok(value) => {
+                if let Some(sc) = scope
+                    && let Ok(mut guard) = self.timed_out.lock()
+                    && guard.is_some_and(|(prev_sc, _)| prev_sc == sc)
+                {
+                    *guard = None;
+                }
+                Some(value)
+            }
+            Err(_) => {
+                if let Some(sc) = scope
+                    && let Ok(mut guard) = self.timed_out.lock()
+                {
+                    *guard = Some((sc, Instant::now() + budget));
+                }
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl SingleFlightProber<()> {
+    fn run_unit<R: Send + 'static>(&self, budget: Duration, work: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+        self.run_scoped(None, budget, move |_| work())
+    }
+
+    fn run_unit_scoped<R: Send + 'static>(
+        &self,
+        scope: Option<u32>,
+        budget: Duration,
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> Option<R> {
+        self.run_scoped(scope, budget, move |_| work())
+    }
+}
+
+/// Create an MTA `IUIAutomation` client bounded by `IUIAutomation2` connection
+/// and transaction timeouts (1:1 with macOS `AXUIElementSetMessagingTimeout`).
+unsafe fn create_bounded_uia(timeout_ms: u32) -> windows::core::Result<IUIAutomation> {
+    // SAFETY: caller initializes an MTA COM apartment on the owning worker thread.
+    unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+            .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))?;
+        if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
+            let _ = uia2.SetConnectionTimeout(timeout_ms);
+            let _ = uia2.SetTransactionTimeout(timeout_ms);
+        }
+        Ok(uia)
+    }
+}
+
+unsafe fn build_focus_cache(uia: &IUIAutomation) -> windows::core::Result<IUIAutomationCacheRequest> {
+    // SAFETY: single-element metadata cache request (never reads text values).
+    unsafe {
+        let cache = uia.CreateCacheRequest()?;
+        cache.SetTreeScope(TreeScope_Element)?;
+        for prop in [
+            UIA_ProcessIdPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_NativeWindowHandlePropertyId,
+            UIA_ControlTypePropertyId,
+        ] {
+            cache.AddProperty(prop)?;
+        }
+        Ok(cache)
+    }
+}
+
+unsafe fn build_scan_cache(uia: &IUIAutomation) -> windows::core::Result<IUIAutomationCacheRequest> {
+    // SAFETY: single-element geometry & password-flag cache request for bounded subtree walks.
+    unsafe {
+        let cache = uia.CreateCacheRequest()?;
+        cache.SetTreeScope(TreeScope_Element)?;
+        for prop in [
+            UIA_IsPasswordPropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_ControlTypePropertyId,
+        ] {
+            cache.AddProperty(prop)?;
+        }
+        Ok(cache)
+    }
+}
+
 const CAPTURE_MASK_TTL: Duration = Duration::from_millis(500);
 const CAPTURE_MASK_FLIGHT_TIMEOUT: Duration = Duration::from_millis(1200);
 const CAPTURE_MASK_MAX_FIELDS: i32 = 128;
@@ -279,12 +448,28 @@ const CAPTURE_MASK_INITIAL_WAIT: Duration = Duration::from_millis(80);
 /// Maximum initial-scan hold window per newly seen PID so hung apps never stall capture
 /// indefinitely (1:1 with macOS `initialScanGrace`).
 const CAPTURE_MASK_INITIAL_GRACE: Duration = Duration::from_millis(350);
+/// Maximum wait for the focused-element password probe (1:1 with macOS `SecureFieldMask.focusWait = 0.1`).
+pub(super) const CAPTURE_MASK_FOCUS_WAIT_MS: u64 = 100;
+/// Hard OS-level UIA COM connection/transaction timeout (1:1 with macOS `messagingTimeout = 0.08`).
+const CAPTURE_MASK_UIA_TIMEOUT_MS: u32 = 80;
+/// Maximum UIA nodes visited per background app scan (1:1 with macOS `scanSecure(maxNodes: 1500)`).
+const CAPTURE_MASK_SCAN_MAX_NODES: usize = 1500;
+/// Maximum wall-clock budget per background app scan (1:1 with macOS `scanSecure(deadline: 0.3)`).
+const CAPTURE_MASK_SCAN_DEADLINE: Duration = Duration::from_millis(300);
+/// Minimum interval between local-sample background mask refreshes (1:1 with macOS `Capture.swift` 250 ms cadence).
+const CAPTURE_MASK_SAMPLE_MIN_INTERVAL: Duration = Duration::from_millis(250);
 const CAPTURE_MASK_WORKER_QUEUE: usize = 16;
 const CAPTURE_MASK_WORKER_THREADS: usize = 3;
 
-fn worker_pool(slot: &OnceLock<mpsc::SyncSender<Job>>, cap: usize, threads: usize) -> &mpsc::SyncSender<Job> {
+type ScanJob = Box<dyn FnOnce(&IUIAutomation, &IUIAutomationCacheRequest) + Send>;
+
+fn scan_worker_pool(
+    slot: &OnceLock<mpsc::SyncSender<ScanJob>>,
+    cap: usize,
+    threads: usize,
+) -> &mpsc::SyncSender<ScanJob> {
     slot.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Job>(cap.max(1));
+        let (tx, rx) = mpsc::sync_channel::<ScanJob>(cap.max(1));
         let shared_rx = Arc::new(Mutex::new(rx));
         for idx in 0..threads.max(1) {
             let rx_clone = Arc::clone(&shared_rx);
@@ -292,10 +477,12 @@ fn worker_pool(slot: &OnceLock<mpsc::SyncSender<Job>>, cap: usize, threads: usiz
                 .name(format!("secure-mask-uia-{idx}"))
                 .spawn(move || {
                     let Ok(_com) = super::initialize_com() else { return };
-                    // SAFETY: each MTA worker thread owns its COM apartment and UIA client.
-                    let Ok(uia) =
-                        (unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
-                    else {
+                    // SAFETY: each MTA worker thread owns its COM apartment, bounded UIA client, and cache request.
+                    let Ok((uia, cache)) = (|| unsafe {
+                        let uia = create_bounded_uia(CAPTURE_MASK_UIA_TIMEOUT_MS)?;
+                        let cache = build_scan_cache(&uia)?;
+                        Ok::<_, windows::core::Error>((uia, cache))
+                    })() else {
                         return;
                     };
                     loop {
@@ -304,7 +491,7 @@ fn worker_pool(slot: &OnceLock<mpsc::SyncSender<Job>>, cap: usize, threads: usiz
                             guard.recv()
                         };
                         match job {
-                            Ok(job) => job(&uia),
+                            Ok(job) => job(&uia, &cache),
                             Err(_) => break,
                         }
                     }
@@ -359,7 +546,7 @@ unsafe fn hwnd_bounds_f64(h: HWND) -> Option<[f64; 4]> {
 /// disjoint from `region` (preventing hung apps on unshared displays from stalling
 /// capture while still probing straddling windows that intersect `region`).
 unsafe fn foreground_disjoint_from_region(
-    raws: &[crate::winlist::RawWindow],
+    lazy_raws: &mut Option<Vec<crate::winlist::RawWindow>>,
     self_pid: u32,
     target: Option<TargetBinding>,
     region: [f64; 4],
@@ -399,6 +586,7 @@ unsafe fn foreground_disjoint_from_region(
                 hwnd_bounds_f64(focus_root).is_some_and(|b| !crate::winlist::rect_intersects_region(b, region));
             return (front_pid, focus_disjoint);
         }
+        let raws = lazy_raws.get_or_insert_with(probe::visible_raw_windows);
         (
             front_pid,
             !crate::winlist::pid_has_window_on_region(raws, self_pid, front_pid, region),
@@ -436,17 +624,102 @@ fn classify_focused_password_bounds(
     }
 }
 
+/// Distinction between absent/unsupported UIA attributes and real errors
+/// (1:1 with macOS `SecureFieldMask.AXRead`: `noValue`/`attributeUnsupported` -> `Absent`,
+/// all other errors -> `Failed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UiaReadDisposition {
+    Absent,
+    Failed,
+}
+
+fn classify_focused_element_err(code: HRESULT) -> UiaReadDisposition {
+    // In `windows-rs`, `S_OK` with a null out-pointer yields `Error::empty()` (`code == S_OK`),
+    // and Windows 10/11 `UIAutomationCore` returns `UIA_E_ELEMENTNOTAVAILABLE` (`0x80040201`)
+    // when no UIA control holds keyboard focus (e.g. File Explorer `CabinetWClass` empty view),
+    // matching macOS `kAXErrorNoValue`.
+    if code == S_OK || code == HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32) {
+        UiaReadDisposition::Absent
+    } else {
+        UiaReadDisposition::Failed
+    }
+}
+
+fn classify_password_attr_err(code: HRESULT) -> UiaReadDisposition {
+    // `UIA_E_NOTSUPPORTED` / `E_NOTIMPL` mean the control does not expose `IsPassword`
+    // (1:1 with macOS `kAXErrorAttributeUnsupported`); all other COM errors fail closed.
+    if code == HRESULT(UIA_E_NOTSUPPORTED as i32) || code == E_NOTIMPL {
+        UiaReadDisposition::Absent
+    } else {
+        UiaReadDisposition::Failed
+    }
+}
+
+/// Only walk UIA ancestors for text/input/container/unknown control types that can sit
+/// as an inner caret/text node inside a Chromium/Electron/XAML/custom password box.
+/// Hop 0 (`focused.CachedIsPassword()`) still runs unconditionally for every control type.
+fn should_walk_password_ancestors(control_type: Option<UIA_CONTROLTYPE_ID>) -> bool {
+    match control_type {
+        None => true,
+        Some(ct) => {
+            ct == UIA_EditControlTypeId
+                || ct == UIA_TextControlTypeId
+                || ct == UIA_DocumentControlTypeId
+                || ct == UIA_CustomControlTypeId
+                || ct == UIA_PaneControlTypeId
+                || ct == UIA_GroupControlTypeId
+                || ct == UIA_ComboBoxControlTypeId
+        }
+    }
+}
+
+fn is_win32_password_edit_style(style: u32, class_name: &str) -> bool {
+    if (style & (ES_PASSWORD as u32)) == 0 {
+        return false;
+    }
+    class_name.eq_ignore_ascii_case("Edit") || class_name.to_ascii_lowercase().contains("richedit")
+}
+
+/// Fast in-kernel Win32 fallback guard when UIA reports no focused element: never treat
+/// an absent UIA focused node as non-password if the native Win32 focus HWND is an
+/// `ES_PASSWORD` Edit/RichEdit control.
+unsafe fn foreground_win32_focus_is_password(front: HWND) -> bool {
+    if front.is_invalid() {
+        return false;
+    }
+    // SAFETY: read-only Win32 thread focus and style queries.
+    unsafe {
+        let thread = GetWindowThreadProcessId(front, None);
+        if thread == 0 {
+            return false;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(thread, &mut info).is_err() || info.hwndFocus.is_invalid() {
+            return false;
+        }
+        let style = GetWindowLongPtrW(info.hwndFocus, GWL_STYLE) as u32;
+        is_win32_password_edit_style(style, &probe::class_name(info.hwndFocus))
+    }
+}
+
 /// Fast single-element focused password probe (1:1 with macOS `SecureFieldMask.focusedField`).
-/// Walks up to 4 same-PID ancestors so Chromium/Electron/XAML inner text nodes inside a
-/// password control never leak, uses rectangle intersection against `region` so straddling
-/// windows are covered while off-display controls are ignored, and fails closed (`Hold`) when
-/// an intersecting foreground UIA query errors or a password control lacks valid bounds.
+/// Uses `GetFocusedElementBuildCache` + `GetParentElementBuildCache` to collapse property reads
+/// into one COM roundtrip per hop, walks up to 4 same-PID ancestors so Chromium/Electron/XAML
+/// inner text nodes inside a password control never leak, uses rectangle intersection against
+/// `region` so straddling windows are covered while off-display controls are ignored, and fails
+/// closed (`Hold`) when an intersecting foreground UIA query errors, times out, or a password
+/// control lacks valid bounds.
 fn probe_focused_password(
     uia: &IUIAutomation,
+    cache: &IUIAutomationCacheRequest,
     target: Option<TargetBinding>,
     region: [f64; 4],
+    deadline: Instant,
 ) -> FocusedPasswordCheck {
-    // SAFETY: read-only single-element UIA query on its own fast MTA worker. Only bounds leave.
+    // SAFETY: read-only single-element cached UIA query on its own bounded MTA worker. Only bounds leave.
     unsafe {
         let front = GetForegroundWindow();
         let front_root = if front.is_invalid() {
@@ -471,9 +744,16 @@ fn probe_focused_password(
         {
             return FocusedPasswordCheck::None;
         }
-        let focused = match uia.GetFocusedElement() {
+        let focused = match uia.GetFocusedElementBuildCache(cache) {
             Ok(el) => el,
-            Err(_) => {
+            Err(err) => {
+                if classify_focused_element_err(err.code()) == UiaReadDisposition::Absent {
+                    return if !front_disjoint && foreground_win32_focus_is_password(front) {
+                        FocusedPasswordCheck::Hold
+                    } else {
+                        FocusedPasswordCheck::None
+                    };
+                }
                 // Fail closed when a real external foreground window intersecting `region` is present;
                 // allow empty focus when there is no foreground window or it is disjoint from `region`.
                 return if front_pid != 0 && !front_disjoint {
@@ -483,7 +763,7 @@ fn probe_focused_password(
                 };
             }
         };
-        let focused_pid = match focused.CurrentProcessId() {
+        let focused_pid = match focused.CachedProcessId() {
             Ok(p) if p > 0 => p as u32,
             _ => {
                 return if front_disjoint {
@@ -502,7 +782,7 @@ fn probe_focused_password(
             return FocusedPasswordCheck::None;
         }
         let enclosing_disjoint = |el: &IUIAutomationElement| {
-            if let Ok(native) = el.CurrentNativeWindowHandle()
+            if let Ok(native) = el.CachedNativeWindowHandle()
                 && !native.0.is_null()
             {
                 let h = HWND(native.0);
@@ -516,35 +796,57 @@ fn probe_focused_password(
         };
         let rect_or_hold = |el: &IUIAutomationElement| {
             let bounds = el
-                .CurrentBoundingRectangle()
+                .CachedBoundingRectangle()
                 .ok()
                 .map(|r| [r.left, r.top, r.right, r.bottom]);
             classify_focused_password_bounds(bounds, region, || enclosing_disjoint(el))
         };
-        match focused.CurrentIsPassword() {
+        match focused.CachedIsPassword() {
             Ok(b) if b.as_bool() => return rect_or_hold(&focused),
             Ok(_) => {}
+            Err(err) if classify_password_attr_err(err.code()) == UiaReadDisposition::Absent => {}
             Err(_) if enclosing_disjoint(&focused) => return FocusedPasswordCheck::None,
             Err(_) => return FocusedPasswordCheck::Hold,
         }
-        // Walk up to 4 same-PID ancestors to catch inner text/caret nodes inside password boxes.
-        if let Ok(walker) = uia.RawViewWalker() {
+        // Walk up to 4 same-PID ancestors only for text/input/container/unknown control types
+        // (1:1 with macOS only walking ancestors for web/caret nodes), stopping at top-level
+        // Window boundaries so non-text native controls (Explorer lists, buttons, menus) never
+        // waste 4 cross-process COM roundtrips per frame.
+        let focused_ct = focused.CachedControlType().ok();
+        if should_walk_password_ancestors(focused_ct)
+            && let Ok(walker) = uia.RawViewWalker()
+        {
             let mut cur = focused;
             for _ in 0..4 {
-                let Ok(parent) = walker.GetParentElement(&cur) else {
-                    break;
+                if Instant::now() >= deadline {
+                    return FocusedPasswordCheck::Hold;
+                }
+                let parent = match walker.GetParentElementBuildCache(&cur, cache) {
+                    Ok(p) => p,
+                    Err(err)
+                        if classify_focused_element_err(err.code()) == UiaReadDisposition::Absent
+                            || classify_password_attr_err(err.code()) == UiaReadDisposition::Absent =>
+                    {
+                        break;
+                    }
+                    Err(_) if enclosing_disjoint(&cur) => return FocusedPasswordCheck::None,
+                    Err(_) => return FocusedPasswordCheck::Hold,
                 };
-                let Ok(p_pid) = parent.CurrentProcessId() else {
+                let Ok(p_pid) = parent.CachedProcessId() else {
                     break;
                 };
                 if p_pid as u32 != focused_pid {
                     break;
                 }
-                match parent.CurrentIsPassword() {
+                match parent.CachedIsPassword() {
                     Ok(b) if b.as_bool() => return rect_or_hold(&parent),
                     Ok(_) => {}
+                    Err(err) if classify_password_attr_err(err.code()) == UiaReadDisposition::Absent => {}
                     Err(_) if enclosing_disjoint(&parent) => return FocusedPasswordCheck::None,
                     Err(_) => return FocusedPasswordCheck::Hold,
+                }
+                if parent.CachedControlType().ok() == Some(UIA_WindowControlTypeId) {
+                    break;
                 }
                 cur = parent;
             }
@@ -553,50 +855,147 @@ fn probe_focused_password(
     }
 }
 
-/// Best-effort async scan of one visible application's shared-display windows
-/// intersecting `region` (1:1 with macOS `SecureFieldMask.scan`), using pre-resolved
-/// `winlist::secure_scan_window_roots` so Store/UWP apps are covered and off-display
-/// windows are skipped without re-enumerating `EnumWindows` for every PID.
-fn scan_window_roots_secure_fields(uia: &IUIAutomation, roots: &[isize], region: [f64; 4]) -> Vec<[f64; 4]> {
-    let mut rects: Vec<[f64; 4]> = Vec::new();
-    if roots.is_empty() {
-        return rects;
-    }
-    // SAFETY: read-only UIA queries scoped to one process's shared-display windows on the background MTA worker.
-    unsafe {
-        let Ok(condition) = uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(true)) else {
-            return rects;
-        };
-        for &root_hwnd in roots {
-            let Ok(root) = uia.ElementFromHandle(probe::hwnd(root_hwnd)) else {
-                continue;
-            };
-            let Ok(fields) = root.FindAll(TreeScope_Subtree, &condition) else {
-                continue;
-            };
-            let Ok(len) = fields.Length() else {
-                continue;
-            };
-            for i in 0..len.min(CAPTURE_MASK_MAX_FIELDS) {
-                if let Ok(el) = fields.GetElement(i)
-                    && let Ok(r) = el.CurrentBoundingRectangle()
-                    && r.right > r.left
-                    && r.bottom > r.top
-                {
-                    let rect = [
-                        r.left as f64,
-                        r.top as f64,
-                        (r.right - r.left) as f64,
-                        (r.bottom - r.top) as f64,
-                    ];
-                    if crate::winlist::rect_intersects_region(rect, region) {
-                        rects.push(rect);
-                    }
+/// Pure bounded DFS tree walk for background password-field scanning (1:1 with macOS
+/// `SecureFieldMask.scanSecure(maxNodes: 1500, deadline: 0.3)`):
+/// - Caps visited nodes at `max_nodes` and wall time at `deadline`;
+/// - Prioritizes `Document` / web-area nodes on top of the stack before toolbar chrome;
+/// - Never descends into children of a detected password control.
+fn walk_secure_tree_bounded<N, FInspect, FChildren>(
+    roots: Vec<N>,
+    region: [f64; 4],
+    max_nodes: usize,
+    deadline: Instant,
+    max_fields: usize,
+    mut inspect: FInspect,
+    mut children: FChildren,
+) -> Vec<[f64; 4]>
+where
+    FInspect: FnMut(&N) -> (bool, Option<[i32; 4]>),
+    FChildren: FnMut(&N) -> Vec<(N, bool)>,
+{
+    let mut rects = Vec::new();
+    let mut stack = roots;
+    stack.reverse();
+    let mut seen = 0usize;
+    while let Some(node) = stack.pop() {
+        if seen >= max_nodes || Instant::now() >= deadline || rects.len() >= max_fields {
+            break;
+        }
+        seen += 1;
+        let (is_password, bounds) = inspect(&node);
+        if is_password {
+            if let Some([left, top, right, bottom]) = bounds
+                && right > left
+                && bottom > top
+            {
+                let rect = [
+                    f64::from(left),
+                    f64::from(top),
+                    f64::from(right) - f64::from(left),
+                    f64::from(bottom) - f64::from(top),
+                ];
+                if crate::winlist::rect_intersects_region(rect, region) {
+                    rects.push(rect);
                 }
             }
+            continue;
+        }
+        if seen >= max_nodes || Instant::now() >= deadline {
+            break;
+        }
+        let kids = children(&node);
+        if kids.is_empty() {
+            continue;
+        }
+        let mut docs = Vec::new();
+        let mut others = Vec::new();
+        for (child, is_doc) in kids {
+            if is_doc {
+                docs.push(child);
+            } else {
+                others.push(child);
+            }
+        }
+        // Push non-documents first, then documents on top so web/document forms are scanned first.
+        for child in others.into_iter().rev() {
+            stack.push(child);
+        }
+        for child in docs.into_iter().rev() {
+            stack.push(child);
         }
     }
     rects
+}
+
+/// Best-effort bounded async scan of one visible application's shared-display windows
+/// intersecting `region` (1:1 with macOS `SecureFieldMask.scanSecure(maxNodes: 1500, deadline: 0.3)`),
+/// using pre-resolved `winlist::secure_scan_window_roots` and `ControlViewWalker` + `CacheRequest`
+/// so heavy Ribbon/add-in apps like Word never block UI threads with unbounded `FindAll`.
+fn scan_window_roots_secure_fields(
+    uia: &IUIAutomation,
+    cache: &IUIAutomationCacheRequest,
+    roots: &[isize],
+    region: [f64; 4],
+) -> Vec<[f64; 4]> {
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let deadline = Instant::now() + CAPTURE_MASK_SCAN_DEADLINE;
+    // SAFETY: read-only cached UIA queries scoped to one process's shared-display windows on the background MTA worker.
+    unsafe {
+        let Ok(walker) = uia.ControlViewWalker() else {
+            return Vec::new();
+        };
+        let mut root_els = Vec::with_capacity(roots.len());
+        for &root_hwnd in roots {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if let Ok(root) = uia.ElementFromHandleBuildCache(probe::hwnd(root_hwnd), cache) {
+                root_els.push(root);
+            }
+        }
+        if root_els.is_empty() {
+            return Vec::new();
+        }
+        walk_secure_tree_bounded(
+            root_els,
+            region,
+            CAPTURE_MASK_SCAN_MAX_NODES,
+            deadline,
+            CAPTURE_MASK_MAX_FIELDS as usize,
+            |el| {
+                let is_pw = el.CachedIsPassword().is_ok_and(|b| b.as_bool());
+                let bounds = if is_pw {
+                    el.CachedBoundingRectangle()
+                        .ok()
+                        .map(|r| [r.left, r.top, r.right, r.bottom])
+                } else {
+                    None
+                };
+                (is_pw, bounds)
+            },
+            |el| {
+                let mut kids = Vec::new();
+                let Ok(mut cur) = walker.GetFirstChildElementBuildCache(el, cache) else {
+                    return kids;
+                };
+                loop {
+                    if Instant::now() >= deadline || kids.len() >= CAPTURE_MASK_SCAN_MAX_NODES {
+                        break;
+                    }
+                    let is_doc = cur.CachedControlType().is_ok_and(|ct| ct == UIA_DocumentControlTypeId);
+                    let next = walker.GetNextSiblingElementBuildCache(&cur, cache);
+                    kids.push((cur, is_doc));
+                    match next {
+                        Ok(n) => cur = n,
+                        Err(_) => break,
+                    }
+                }
+                kids
+            },
+        )
+    }
 }
 
 fn combine_secure_mask(focused: FocusedPasswordCheck, cached_rects: &[[f64; 4]]) -> SecureMaskVerdict {
@@ -634,6 +1033,9 @@ pub(super) struct CaptureSecureMask {
     unseen_first_seen: HashMap<u32, Instant>,
     flights: HashMap<u32, CaptureMaskFlight>,
     active_worker_pids: Arc<Mutex<HashSet<u32>>>,
+    last_focused_rect: Option<[f64; 4]>,
+    last_sample_refresh: Option<Instant>,
+    last_sample_bg_rects: Vec<[f64; 4]>,
 }
 
 impl CaptureSecureMask {
@@ -641,6 +1043,72 @@ impl CaptureSecureMask {
         self.by_pid.clear();
         self.unseen_first_seen.clear();
         self.flights.clear();
+        self.last_focused_rect = None;
+        self.last_sample_refresh = None;
+        self.last_sample_bg_rects.clear();
+    }
+
+    fn record_focused_mask(&mut self, focused: FocusedPasswordCheck) {
+        match focused {
+            FocusedPasswordCheck::Rect(r) => self.last_focused_rect = Some(r),
+            FocusedPasswordCheck::None => self.last_focused_rect = None,
+            FocusedPasswordCheck::Hold => {}
+        }
+    }
+
+    fn rects_for_sample_with<F>(&mut self, now: Instant, refresh_bg: F) -> Vec<[f64; 4]>
+    where
+        F: FnOnce(&mut Self) -> Vec<[f64; 4]>,
+    {
+        if self
+            .last_sample_refresh
+            .is_none_or(|at| now.saturating_duration_since(at) >= CAPTURE_MASK_SAMPLE_MIN_INTERVAL)
+        {
+            self.last_sample_bg_rects = refresh_bg(self);
+            self.last_sample_refresh = Some(now);
+        }
+        let mut out =
+            Vec::with_capacity(self.last_sample_bg_rects.len() + usize::from(self.last_focused_rect.is_some()));
+        if let Some(r) = self.last_focused_rect {
+            out.push(r);
+        }
+        out.extend_from_slice(&self.last_sample_bg_rects);
+        out
+    }
+
+    /// Cached mask rects for high-frequency (30 FPS) local pixel-change sampling.
+    /// Never invokes the focused UIA prober (zero contention with actual `grab_planned`
+    /// captures, which always run a live focused check before any pixel leaves the host)
+    /// and throttles background multi-PID scan warming to `CAPTURE_MASK_SAMPLE_MIN_INTERVAL`
+    /// (250 ms, 1:1 with macOS `Capture.swift`).
+    pub fn rects_for_sample(&mut self, region: [f64; 4], target: Option<TargetBinding>) -> Vec<[f64; 4]> {
+        let now = Instant::now();
+        self.rects_for_sample_with(now, |this| {
+            let self_pid = std::process::id();
+            let mut lazy_raws = None;
+            let (front_pid, _) = unsafe { foreground_disjoint_from_region(&mut lazy_raws, self_pid, target, region) };
+            let raws = lazy_raws.get_or_insert_with(probe::visible_raw_windows);
+            let target_pids = crate::winlist::resolve_secure_scan_pids(
+                raws,
+                self_pid,
+                front_pid,
+                target,
+                region,
+                crate::winlist::MAX_VISIBLE_SECURE_SCAN_PIDS,
+            );
+            match this.evaluate_multi_pid_live(
+                now,
+                FocusedPasswordCheck::None,
+                raws,
+                &target_pids,
+                self_pid,
+                region,
+                Duration::ZERO,
+            ) {
+                SecureMaskVerdict::Mask(rects) => rects,
+                SecureMaskVerdict::Hold => Vec::new(),
+            }
+        })
     }
 
     fn harvest_flights(&mut self, now: Instant) {
@@ -778,53 +1246,21 @@ impl CaptureSecureMask {
         combine_secure_mask(focused, &known)
     }
 
-    pub fn rects_for_capture(
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_multi_pid_live(
         &mut self,
+        now: Instant,
+        focused: FocusedPasswordCheck,
+        raws: &[crate::winlist::RawWindow],
+        target_pids: &[u32],
+        self_pid: u32,
         region: [f64; 4],
-        target: Option<TargetBinding>,
-        blocking_budget_ms: u64,
+        initial_wait: Duration,
     ) -> SecureMaskVerdict {
-        static FOCUSED_MASK_WORKER: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
-        static CAPTURE_MASK_WORKER: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
-        let now = Instant::now();
-        let self_pid = std::process::id();
-        let raws = probe::raw_windows();
-
-        // 1. Fast single-element focused password probe (never queued behind subtree scans).
-        // Short-circuit BEFORE sending any UIA job when focus is provably disjoint from `region`,
-        // and fail closed (`Hold`) on timeout/busy/COM failure for intersecting windows.
-        let (front_pid, skip_focus_uia) = unsafe { foreground_disjoint_from_region(&raws, self_pid, target, region) };
-        let focused = if skip_focus_uia {
-            FocusedPasswordCheck::None
-        } else {
-            let focus_budget = blocking_budget_ms.clamp(25, 80);
-            query_on(&FOCUSED_MASK_WORKER, focus_budget, move |uia| {
-                Some(probe_focused_password(uia, target, region))
-            })
-            .unwrap_or(FocusedPasswordCheck::Hold)
-        };
-        if focused == FocusedPasswordCheck::Hold {
-            return SecureMaskVerdict::Hold;
-        }
-
-        // 2. Resolve up to 6 visible window owner PIDs intersecting `region` and evaluate
-        // cached masks + async background refreshes + frame #1 initial scan hold.
-        let target_pids = crate::winlist::resolve_secure_scan_pids(
-            &raws,
-            self_pid,
-            front_pid,
-            target,
-            region,
-            crate::winlist::MAX_VISIBLE_SECURE_SCAN_PIDS,
-        );
-        let initial_wait = if blocking_budget_ms > 0 {
-            CAPTURE_MASK_INITIAL_WAIT
-        } else {
-            Duration::ZERO
-        };
+        static CAPTURE_MASK_WORKER: OnceLock<mpsc::SyncSender<ScanJob>> = OnceLock::new();
         let active_pids = Arc::clone(&self.active_worker_pids);
-        self.evaluate_multi_pid(now, focused, &target_pids, self_pid, initial_wait, |scan_pid| {
-            let roots = crate::winlist::secure_scan_window_roots(&raws, self_pid, scan_pid, region);
+        self.evaluate_multi_pid(now, focused, target_pids, self_pid, initial_wait, |scan_pid| {
+            let roots = crate::winlist::secure_scan_window_roots(raws, self_pid, scan_pid, region);
             {
                 let Ok(mut set) = active_pids.lock() else {
                     return None;
@@ -836,12 +1272,12 @@ impl CaptureSecureMask {
             let guard_set = Arc::clone(&active_pids);
             let job_deadline = now + CAPTURE_MASK_FLIGHT_TIMEOUT;
             let (tx, rx) = mpsc::sync_channel(1);
-            let sent = worker_pool(
+            let sent = scan_worker_pool(
                 &CAPTURE_MASK_WORKER,
                 CAPTURE_MASK_WORKER_QUEUE,
                 CAPTURE_MASK_WORKER_THREADS,
             )
-            .try_send(Box::new(move |uia| {
+            .try_send(Box::new(move |uia, cache| {
                 let _guard = ActiveScanGuard {
                     active: guard_set,
                     pid: scan_pid,
@@ -849,7 +1285,7 @@ impl CaptureSecureMask {
                 if Instant::now() >= job_deadline {
                     return;
                 }
-                let _ = tx.send(scan_window_roots_secure_fields(uia, &roots, region));
+                let _ = tx.send(scan_window_roots_secure_fields(uia, cache, &roots, region));
             }));
             if sent.is_err() {
                 if let Ok(mut set) = active_pids.lock() {
@@ -859,6 +1295,80 @@ impl CaptureSecureMask {
             }
             Some(rx)
         })
+    }
+
+    pub fn rects_for_capture(
+        &mut self,
+        region: [f64; 4],
+        target: Option<TargetBinding>,
+        blocking_budget_ms: u64,
+    ) -> SecureMaskVerdict {
+        static FOCUSED_MASK_PROBER: OnceLock<SingleFlightProber<(IUIAutomation, IUIAutomationCacheRequest)>> =
+            OnceLock::new();
+        let self_pid = std::process::id();
+        let mut lazy_raws = None;
+
+        // 1. Single-flight cached focused password probe (never queued behind subtree scans
+        // or stale timed-out probes; bounded by 80 ms UIA transaction timeout and 100 ms wait).
+        // Defer visible-window enumeration until after the focus check (unless the rare
+        // disjoint-foreground fallback needs it) and start the focus deadline right before
+        // dispatching so window enumeration never steals from the 100 ms UIA budget.
+        let (front_pid, skip_focus_uia) =
+            unsafe { foreground_disjoint_from_region(&mut lazy_raws, self_pid, target, region) };
+        let focused = if skip_focus_uia {
+            FocusedPasswordCheck::None
+        } else {
+            let focus_budget = Duration::from_millis(blocking_budget_ms.clamp(25, CAPTURE_MASK_FOCUS_WAIT_MS));
+            let prober = FOCUSED_MASK_PROBER.get_or_init(|| {
+                SingleFlightProber::with_context("secure-focus-uia", || {
+                    let _com = super::initialize_com().ok()?;
+                    // Keep the COM apartment initialized for the lifetime of this static MTA worker.
+                    std::mem::forget(_com);
+                    // SAFETY: this MTA worker owns its bounded UIA client and cache request.
+                    unsafe {
+                        let uia = create_bounded_uia(CAPTURE_MASK_UIA_TIMEOUT_MS).ok()?;
+                        let cache = build_focus_cache(&uia).ok()?;
+                        Some((uia, cache))
+                    }
+                })
+            });
+            let deadline = Instant::now() + focus_budget;
+            let scope = (front_pid != 0).then_some(front_pid);
+            prober
+                .run_scoped(scope, focus_budget, move |(uia, cache)| {
+                    probe_focused_password(uia, cache, target, region, deadline)
+                })
+                .unwrap_or(FocusedPasswordCheck::Hold)
+        };
+        self.record_focused_mask(focused);
+        if focused == FocusedPasswordCheck::Hold {
+            return SecureMaskVerdict::Hold;
+        }
+
+        // 2. Resolve up to 6 visible window owner PIDs intersecting `region` and evaluate
+        // cached masks + async bounded background refreshes + frame #1 initial scan hold.
+        let now = Instant::now();
+        let raws = lazy_raws.get_or_insert_with(probe::visible_raw_windows);
+        let target_pids = crate::winlist::resolve_secure_scan_pids(
+            raws,
+            self_pid,
+            front_pid,
+            target,
+            region,
+            crate::winlist::MAX_VISIBLE_SECURE_SCAN_PIDS,
+        );
+        let initial_wait = if blocking_budget_ms > 0 {
+            CAPTURE_MASK_INITIAL_WAIT
+        } else {
+            Duration::ZERO
+        };
+        let verdict = self.evaluate_multi_pid_live(now, focused, raws, &target_pids, self_pid, region, initial_wait);
+        if let SecureMaskVerdict::Mask(ref rects) = verdict {
+            let bg_start = usize::from(matches!(focused, FocusedPasswordCheck::Rect(_)));
+            self.last_sample_bg_rects = rects.get(bg_start..).unwrap_or(&[]).to_vec();
+            self.last_sample_refresh = Some(now);
+        }
+        verdict
     }
 }
 
@@ -1477,6 +1987,331 @@ fn multi_pid_capture_secure_mask_retains_background_masks_and_holds_first_frame(
 
     mask.reset();
     assert!(mask.by_pid.is_empty() && mask.unseen_first_seen.is_empty() && mask.flights.is_empty());
+}
+
+#[test]
+fn secure_mask_constants_match_macos_parity_bounds() {
+    assert_eq!(CAPTURE_MASK_FOCUS_WAIT_MS, 100);
+    assert_eq!(CAPTURE_MASK_UIA_TIMEOUT_MS, 80);
+    assert_eq!(CAPTURE_MASK_SCAN_MAX_NODES, 1500);
+    assert_eq!(CAPTURE_MASK_SCAN_DEADLINE, Duration::from_millis(300));
+    assert_eq!(CAPTURE_MASK_SAMPLE_MIN_INTERVAL, Duration::from_millis(250));
+}
+
+#[test]
+fn single_flight_prober_fails_closed_immediately_when_busy_without_queueing_backlog() {
+    let prober = SingleFlightProber::new();
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let release_worker = Arc::clone(&release);
+
+    // 1. Slow probe exceeds caller budget -> fails closed (None).
+    let first = prober.run_unit(Duration::from_millis(30), move || {
+        let (lock, cv) = &*release_worker;
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            done = cv.wait(done).unwrap();
+        }
+        42_u32
+    });
+    assert_eq!(first, None);
+
+    // 2. While first probe is still running, second caller returns None immediately
+    //    without queueing stale backlog behind the slow probe.
+    let started = Instant::now();
+    let second = prober.run_unit(Duration::from_millis(80), || 99_u32);
+    assert_eq!(second, None);
+    assert!(
+        started.elapsed() < Duration::from_millis(25),
+        "busy prober must reject immediately instead of queueing behind hung probe"
+    );
+
+    // 3. Once the slow probe finishes, subsequent calls recover cleanly.
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut recovered = None;
+    while Instant::now() < deadline {
+        if let Some(v) = prober.run_unit(Duration::from_millis(50), || 7_u32) {
+            recovered = Some(v);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(recovered, Some(7));
+}
+
+#[test]
+fn bounded_secure_tree_walk_enforces_max_nodes_deadline_and_prioritizes_documents() {
+    #[derive(Clone)]
+    struct Node {
+        is_password: bool,
+        is_document: bool,
+        bounds: Option<[i32; 4]>,
+        children: Vec<usize>,
+    }
+
+    let region = [0.0, 0.0, 1920.0, 1080.0];
+
+    // Tree with 10 toolbar chrome buttons listed BEFORE a Document containing a password field.
+    // With max_nodes = 5, prioritizing Document nodes finds the password box before budget runs out.
+    let mut nodes = vec![Node {
+        is_password: false,
+        is_document: false,
+        bounds: None,
+        children: (1..=10).chain(std::iter::once(11)).collect(),
+    }];
+    for _ in 0..10 {
+        nodes.push(Node {
+            is_password: false,
+            is_document: false,
+            bounds: Some([10, 10, 40, 30]),
+            children: vec![],
+        });
+    }
+    // Node 11: Document with password child 12 (which itself has child 13 that must not be visited).
+    nodes.push(Node {
+        is_password: false,
+        is_document: true,
+        bounds: Some([100, 100, 800, 600]),
+        children: vec![12],
+    });
+    nodes.push(Node {
+        is_password: true,
+        is_document: false,
+        bounds: Some([200, 220, 420, 252]),
+        children: vec![13],
+    });
+    nodes.push(Node {
+        is_password: true,
+        is_document: false,
+        bounds: Some([210, 225, 250, 245]),
+        children: vec![],
+    });
+
+    let mut visited = 0usize;
+    let found = walk_secure_tree_bounded(
+        vec![0_usize],
+        region,
+        5,
+        Instant::now() + Duration::from_secs(1),
+        128,
+        |&id| {
+            visited += 1;
+            let n = &nodes[id];
+            (n.is_password, n.bounds)
+        },
+        |&id| nodes[id].children.iter().map(|&c| (c, nodes[c].is_document)).collect(),
+    );
+    assert_eq!(found, vec![[200.0, 220.0, 220.0, 32.0]]);
+    assert!(visited <= 5, "bounded walk must stop at max_nodes=5, visited {visited}");
+
+    // Expired deadline stops immediately with 0 work.
+    let mut visited_expired = 0usize;
+    let found_expired = walk_secure_tree_bounded(
+        vec![0_usize],
+        region,
+        1500,
+        Instant::now() - Duration::from_millis(1),
+        128,
+        |_| {
+            visited_expired += 1;
+            (true, Some([10, 10, 100, 40]))
+        },
+        |_| vec![],
+    );
+    assert!(found_expired.is_empty());
+    assert_eq!(visited_expired, 0);
+}
+
+#[test]
+fn uia_error_classification_matches_macos_absent_vs_failed_contract() {
+    use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, E_NOTIMPL, S_OK};
+    use windows::Win32::UI::Accessibility::{UIA_E_ELEMENTNOTAVAILABLE, UIA_E_NOTSUPPORTED, UIA_E_TIMEOUT};
+    use windows::core::HRESULT;
+
+    // Both `S_OK` (null out-ptr) and `UIA_E_ELEMENTNOTAVAILABLE` (`0x80040201`, e.g. Windows 11
+    // File Explorer `CabinetWClass` with no focused control) map to `Absent` (1:1 with macOS
+    // `kAXErrorNoValue`).
+    assert_eq!(classify_focused_element_err(S_OK), UiaReadDisposition::Absent);
+    assert_eq!(
+        classify_focused_element_err(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)),
+        UiaReadDisposition::Absent
+    );
+    const COR_E_TIMEOUT: HRESULT = HRESULT(0x8013_1505u32 as i32);
+    for err in [E_ACCESSDENIED, E_FAIL, HRESULT(UIA_E_TIMEOUT as i32), COR_E_TIMEOUT] {
+        assert_eq!(classify_focused_element_err(err), UiaReadDisposition::Failed);
+    }
+
+    assert_eq!(
+        classify_password_attr_err(HRESULT(UIA_E_NOTSUPPORTED as i32)),
+        UiaReadDisposition::Absent
+    );
+    assert_eq!(classify_password_attr_err(E_NOTIMPL), UiaReadDisposition::Absent);
+    // Reading `IsPassword` on an already-fetched focused element must still fail closed on
+    // `UIA_E_ELEMENTNOTAVAILABLE` and timeouts.
+    for err in [
+        E_ACCESSDENIED,
+        E_FAIL,
+        HRESULT(UIA_E_TIMEOUT as i32),
+        COR_E_TIMEOUT,
+        HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32),
+    ] {
+        assert_eq!(classify_password_attr_err(err), UiaReadDisposition::Failed);
+    }
+}
+
+#[test]
+fn password_ancestor_walk_skips_non_text_native_controls_and_keeps_inputs_and_unknowns() {
+    use windows::Win32::UI::Accessibility::{
+        UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_DataItemControlTypeId, UIA_ListControlTypeId,
+        UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_TabItemControlTypeId, UIA_ToolBarControlTypeId,
+        UIA_TreeItemControlTypeId,
+    };
+
+    for keep in [
+        Some(UIA_EditControlTypeId),
+        Some(UIA_TextControlTypeId),
+        Some(UIA_DocumentControlTypeId),
+        Some(UIA_CustomControlTypeId),
+        Some(UIA_PaneControlTypeId),
+        Some(UIA_GroupControlTypeId),
+        Some(UIA_ComboBoxControlTypeId),
+        None,
+    ] {
+        assert!(
+            should_walk_password_ancestors(keep),
+            "expected ancestor walk for {keep:?}"
+        );
+    }
+
+    for skip in [
+        UIA_ListItemControlTypeId,
+        UIA_ListControlTypeId,
+        UIA_TreeItemControlTypeId,
+        UIA_ButtonControlTypeId,
+        UIA_MenuItemControlTypeId,
+        UIA_TabItemControlTypeId,
+        UIA_DataItemControlTypeId,
+        UIA_WindowControlTypeId,
+        UIA_CheckBoxControlTypeId,
+        UIA_ToolBarControlTypeId,
+    ] {
+        assert!(
+            !should_walk_password_ancestors(Some(skip)),
+            "must skip redundant ancestor walk for {skip:?}"
+        );
+    }
+
+    assert!(is_win32_password_edit_style(ES_PASSWORD as u32, "Edit"));
+    assert!(is_win32_password_edit_style(ES_PASSWORD as u32, "RICHEDIT50W"));
+    assert!(!is_win32_password_edit_style(0, "Edit"));
+    assert!(!is_win32_password_edit_style(ES_PASSWORD as u32, "SysListView32"));
+    assert!(!is_win32_password_edit_style(ES_PASSWORD as u32, "CabinetWClass"));
+}
+
+#[test]
+fn single_flight_prober_cools_down_timed_out_scope_without_blocking_other_scopes() {
+    let prober = SingleFlightProber::new();
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let release_worker = Arc::clone(&release);
+
+    // 1. Scope 101 times out after 40 ms -> enters 1-budget cooldown for scope 101.
+    let first = prober.run_unit_scoped(Some(101), Duration::from_millis(40), move || {
+        let (lock, cv) = &*release_worker;
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            done = cv.wait(done).unwrap();
+        }
+        1_u32
+    });
+    assert_eq!(first, None);
+
+    // Release the worker thread so `busy` clears immediately.
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    std::thread::sleep(Duration::from_millis(10));
+
+    // 2. While still inside scope 101's 40 ms cooldown, scope 101 returns None immediately
+    //    without invoking work, whereas a different scope (202) probes immediately.
+    let mut ran_same_scope = false;
+    let started = Instant::now();
+    let cooled = prober.run_unit_scoped(Some(101), Duration::from_millis(40), || 99_u32);
+    if cooled.is_some() {
+        ran_same_scope = true;
+    }
+    assert_eq!(cooled, None);
+    assert!(!ran_same_scope);
+    assert!(started.elapsed() < Duration::from_millis(20));
+
+    let other = prober.run_unit_scoped(Some(202), Duration::from_millis(40), || 202_u32);
+    assert_eq!(other, Some(202));
+
+    // 3. After scope 101's cooldown elapses, scope 101 probes cleanly again.
+    std::thread::sleep(Duration::from_millis(45));
+    let recovered = prober.run_unit_scoped(Some(101), Duration::from_millis(40), || 101_u32);
+    assert_eq!(recovered, Some(101));
+}
+
+#[test]
+fn sample_mask_uses_cached_rects_without_focused_probe_and_throttles_refresh() {
+    let mut mask = CaptureSecureMask::default();
+    let t0 = Instant::now();
+    let focused_pw = [50.0, 60.0, 180.0, 28.0];
+    let bg_pw = [400.0, 150.0, 200.0, 30.0];
+
+    // Seed background cache via one real capture evaluation.
+    let v = mask.evaluate_multi_pid(
+        t0,
+        FocusedPasswordCheck::Rect(focused_pw),
+        &[10],
+        999,
+        Duration::from_millis(20),
+        |_| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _ = tx.send(vec![bg_pw]);
+            Some(rx)
+        },
+    );
+    assert_eq!(v, SecureMaskVerdict::Mask(vec![focused_pw, bg_pw]));
+    mask.record_focused_mask(FocusedPasswordCheck::Rect(focused_pw));
+
+    // Sample ticks at 33 ms cadence inside the 250 ms sample throttle window return cached
+    // focused + background rects with zero refresh callbacks.
+    let mut refreshes = 0usize;
+    let s1 = mask.rects_for_sample_with(t0 + Duration::from_millis(33), |_| {
+        refreshes += 1;
+        vec![bg_pw]
+    });
+    assert_eq!(s1, vec![focused_pw, bg_pw]);
+    assert_eq!(refreshes, 1, "first sample tick primes sample timestamp");
+
+    let s2 = mask.rects_for_sample_with(t0 + Duration::from_millis(66), |_| {
+        refreshes += 1;
+        vec![bg_pw]
+    });
+    assert_eq!(s2, vec![focused_pw, bg_pw]);
+    assert_eq!(refreshes, 1, "intermediate 33 ms tick must reuse cached rects");
+
+    let s3 = mask.rects_for_sample_with(t0 + Duration::from_millis(290), |_| {
+        refreshes += 1;
+        vec![bg_pw]
+    });
+    assert_eq!(s3, vec![focused_pw, bg_pw]);
+    assert_eq!(refreshes, 2, "after >= 250 ms, sample tick refreshes background cache");
+
+    // Once real capture reports no focused password, cached focused rect is cleared.
+    mask.record_focused_mask(FocusedPasswordCheck::None);
+    let s4 = mask.rects_for_sample_with(t0 + Duration::from_millis(320), |_| {
+        refreshes += 1;
+        vec![bg_pw]
+    });
+    assert_eq!(s4, vec![bg_pw]);
 }
 
 #[test]

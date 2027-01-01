@@ -663,10 +663,21 @@ def test_inspect_id_is_a_positive_uint32_for_region_frames_only():
 def test_command_result_schema_requires_canonical_via_and_forbids_zero_delivery_contradiction():
     # Valid canonical receipts (including Windows workspace open-app and zero-delivery refusals)
     for valid in (
-        {"cmd_id": "c1", "ok": True, "at": 1.0, "observed": {"via": "workspace", "open": "app", "opened_app": "Notepad"}},
+        {
+            "cmd_id": "c1",
+            "ok": True,
+            "at": 1.0,
+            "observed": {"via": "workspace", "open": "app", "opened_app": "Notepad"},
+        },
         {"cmd_id": "c2", "ok": False, "at": 1.0, "error": "stale_target", "observed": {"via": "none", "posted": "0"}},
         {"cmd_id": "c3", "ok": False, "at": 1.0, "error": "screen_unavailable", "observed": {"via": "none"}},
-        {"cmd_id": "c4", "ok": False, "at": 1.0, "error": "effect_unknown", "observed": {"via": "hid-events", "posted": "unknown"}},
+        {
+            "cmd_id": "c4",
+            "ok": False,
+            "at": 1.0,
+            "error": "effect_unknown",
+            "observed": {"via": "hid-events", "posted": "unknown"},
+        },
     ):
         assert not errors(envelope("computer.command.results", {"results": [valid]})), valid
 
@@ -674,10 +685,21 @@ def test_command_result_schema_requires_canonical_via_and_forbids_zero_delivery_
     for invalid in (
         {"cmd_id": "b1", "ok": False, "at": 1.0, "error": "stale_target"},
         {"cmd_id": "b2", "ok": True, "at": 1.0, "observed": {}},
-        {"cmd_id": "b3", "ok": True, "at": 1.0, "observed": {"via": "windows-app", "open": "app", "opened_app": "Notepad"}},
+        {
+            "cmd_id": "b3",
+            "ok": True,
+            "at": 1.0,
+            "observed": {"via": "windows-app", "open": "app", "opened_app": "Notepad"},
+        },
         {"cmd_id": "b4", "ok": True, "at": 1.0, "observed": {"via": "unknown-channel"}},
         {"cmd_id": "b5", "ok": False, "at": 1.0, "error": "stale_target", "observed": {"via": "none", "posted": "1"}},
-        {"cmd_id": "b6", "ok": False, "at": 1.0, "error": "effect_unknown", "observed": {"via": "none", "posted": "unknown"}},
+        {
+            "cmd_id": "b6",
+            "ok": False,
+            "at": 1.0,
+            "error": "effect_unknown",
+            "observed": {"via": "none", "posted": "unknown"},
+        },
     ):
         assert errors(envelope("computer.command.results", {"results": [invalid]})), invalid
 
@@ -703,12 +725,100 @@ def test_structured_error_and_live_state_fields_validate_against_spec():
             {
                 "on": False,
                 "provider": "raixis-realtime:qwen3.8-omni-flash-realtime",
-                "error": "锐识积分不足，请充值后恢复监听。",
+                "error": "锐识积分不足，请充值后恢复聆听。",
                 "error_code": "insufficient_credits",
                 "error_category": "credits",
             },
         )
     )
     assert errors(
-        envelope("live.state", {"on": False, "error": "x", "error_category": "unknown_category"})
+        envelope("live.state", {"on": False, "error": "x", "error_category": "unknown_category"}),
     )
+
+
+def test_app_quit_capability_schema_and_owner_gate():
+    from types import SimpleNamespace
+
+    from freefall.server.app_quit import APP_QUIT_REASON_USER, CAP_APP_QUIT, can_quit_self, emit_app_quit
+
+    assert CAP_APP_QUIT == "app.quit"
+    assert CAP_APP_QUIT in SPEC["x-capabilities"]
+    assert "app.quit" in events(B2C)
+
+    for valid in ({}, {"reason": APP_QUIT_REASON_USER}):
+        assert not errors(envelope("app.quit", valid)), valid
+    for invalid in (
+        {"reason": "other"},
+        {"reason": ""},
+        {"reason": None},
+        {"reason": "user_request", "extra": 1},
+    ):
+        assert errors(envelope("app.quit", invalid)), invalid
+    # Client-to-brain envelope without brain metadata is rejected.
+    assert errors({"type": "app.quit", "data": {"reason": "user_request"}})
+
+    emitted: list[tuple[str, dict]] = []
+
+    async def fake_emit(kind: str, **data):
+        emitted.append((kind, data))
+
+    owner_ok = SimpleNamespace(
+        _closed=False,
+        owner=True,
+        owner_proof="a" * 64,
+        capabilities={CAP_APP_QUIT},
+        emit=fake_emit,
+    )
+    assert can_quit_self(owner_ok) is True
+    assert asyncio.run(emit_app_quit(owner_ok)) is True
+    assert emitted == [("app.quit", {"reason": "user_request"})]
+
+    emitted.clear()
+    # Non-owner, missing/blank owner_proof, missing/malformed capabilities, closed, local/ws=None,
+    # stopping, or invalid/unhashable reason all fail closed.
+    assert can_quit_self(None) is False
+    assert asyncio.run(emit_app_quit(None)) is False
+    for blocked in (
+        SimpleNamespace(_closed=False, owner=False, owner_proof="a" * 64, capabilities={CAP_APP_QUIT}, emit=fake_emit),
+        SimpleNamespace(_closed=False, owner=1, owner_proof="a" * 64, capabilities={CAP_APP_QUIT}, emit=fake_emit),
+        SimpleNamespace(_closed=False, owner=True, owner_proof=None, capabilities={CAP_APP_QUIT}, emit=fake_emit),
+        SimpleNamespace(_closed=False, owner=True, owner_proof="   ", capabilities={CAP_APP_QUIT}, emit=fake_emit),
+        SimpleNamespace(_closed=False, owner=True, owner_proof=12345, capabilities={CAP_APP_QUIT}, emit=fake_emit),
+        SimpleNamespace(_closed=False, owner=True, owner_proof="a" * 64, capabilities=set(), emit=fake_emit),
+        SimpleNamespace(_closed=False, owner=True, owner_proof="a" * 64, capabilities="app.quit", emit=fake_emit),
+        SimpleNamespace(_closed=False, owner=True, owner_proof="a" * 64, capabilities=123, emit=fake_emit),
+        SimpleNamespace(_closed=True, owner=True, owner_proof="a" * 64, capabilities={CAP_APP_QUIT}, emit=fake_emit),
+        SimpleNamespace(
+            _closed=False, local=True, owner=True, owner_proof="a" * 64, capabilities={CAP_APP_QUIT}, emit=fake_emit
+        ),
+        SimpleNamespace(
+            _closed=False, ws=None, owner=True, owner_proof="a" * 64, capabilities={CAP_APP_QUIT}, emit=fake_emit
+        ),
+    ):
+        assert can_quit_self(blocked) is False
+        assert asyncio.run(emit_app_quit(blocked)) is False
+    stopping_owner = SimpleNamespace(
+        _closed=False, stopping=True, owner=True, owner_proof="a" * 64, capabilities={CAP_APP_QUIT}, emit=fake_emit
+    )
+    assert asyncio.run(emit_app_quit(stopping_owner)) is False
+    for bad_reason in ("invalid_reason", None, 123, ["user_request"], {"reason": "user_request"}):
+        assert asyncio.run(emit_app_quit(owner_ok, reason=bad_reason)) is False  # type: ignore[arg-type]
+    assert emitted == []
+
+    # Verify against a real Session wired to FakeWS and validate emitted envelope against SPEC.
+    async def run_real_session():
+        ws = FakeWS()
+        real_s = Session(Config(provider="fake:demo", decider="fake", stt="none"), ws)
+        real_s.owner = True
+        real_s.owner_proof = "b" * 64
+        real_s.capabilities = {CAP_APP_QUIT}
+        assert can_quit_self(real_s) is True
+        assert await emit_app_quit(real_s) is True
+        await real_s.close()
+        return ws.text
+
+    frames = asyncio.run(run_real_session())
+    assert len(frames) == 1
+    assert frames[0]["type"] == "app.quit"
+    assert frames[0]["data"] == {"reason": "user_request"}
+    assert not errors(frames[0]), errors(frames[0])

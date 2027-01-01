@@ -22,8 +22,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let state = AppState.shared
     var statusItem: NSStatusItem?
     private lazy var island = IslandSession(state: state)
-    private lazy var islandPanel = IslandPanel(session: island)
+    private lazy var islandPanel: IslandPanel = makeIslandPanel()
     private lazy var pinnedSurfaces = PinnedSurfaceController(store: state.surfaceStore)
+
+    private func makeIslandPanel() -> IslandPanel {
+        let panel = IslandPanel(session: island)
+        panel.onNeedsSharingRebuild = { [weak self] in
+            guard let self else { return }
+            self.islandPanel = IslandPanel.rebuildForSharingType(replacing: self.islandPanel)
+        }
+        return panel
+    }
     private var permissionGuide: PermissionGuideController?
     var windows: [String: NSWindow] = [:]
     var hotkey: Hotkey?
@@ -276,6 +285,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Reopening from Dock or Spotlight may activate us before the delegate
     /// callback. Show the island passively and leave typing to an explicit edit.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if AppInstallLifecycle.promptRelaunchIfReplacedOnDisk() {
+            return false
+        }
         if !state.onboarded {
             show("onboarding")
         } else {
@@ -489,7 +501,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, let run, let button else { return }
             button.title = " " + run.elapsed() + (self.state.testIssue == nil ? "" : " !")
             button.toolTip = self.state.testIssue.map { $0 + "\n" + stop }
-                ?? tr("本机正在录制麦克风和共享画面。点击停止录制和监听。",
+                ?? tr("本机正在录制麦克风和共享画面。点击停止录制和聆听。",
                       "Recording the microphone and shared screen locally. Click to stop recording and listening.")
         }
         recordingTick = tick
@@ -503,7 +515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if state.testRun != nil {
             let alert = NSAlert()
             alert.messageText = tr("本机仍在录制", "Local recording is still active")
-            alert.informativeText = tr("退出会结束录制和监听，并保存已录下的内容。", "Quitting ends recording and listening and saves the recording.")
+            alert.informativeText = tr("退出会结束录制和聆听，并保存已录下的内容。", "Quitting ends recording and listening and saves the recording.")
             alert.addButton(withTitle: tr("继续录制", "Keep recording"))
             alert.addButton(withTitle: tr("停止录制并退出", "Stop recording and quit"))
             guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
@@ -545,7 +557,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         b.image = StatusIcon.image(running: activity.isActive)
         let voiceHint: String
         if state.testRun != nil {
-            voiceHint = tr("本机录制中。暂停监听不会停止录制。点红色计时器停止录制。", "Recording locally. Pausing listening keeps recording. Click the red timer to stop.")
+            voiceHint = tr("本机录制中。暂停聆听不会停止录制。点红色计时器停止录制。", "Recording locally. Pausing listening keeps recording. Click the red timer to stop.")
         } else if state.live {
             voiceHint = state.hostedVoice
                 ? ListeningGuidance.menuBarLiveHint
@@ -553,7 +565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if state.listeningPaused && !state.listening {
             voiceHint = ListeningGuidance.menuBarPausedHint
         } else if state.automaticIslandVoice && !state.listening {
-            voiceHint = tr("唤起小岛即开始倾听。", "Show the island to start listening.")
+            voiceHint = tr("唤起小岛即开始聆听。", "Show the island to start listening.")
         } else if !state.usesPushToTalkShortcut {
             if let key = state.workingPrimaryVoiceShortcut {
                 voiceHint = tr("按 \(key.display) 唤醒并开麦。", "Press \(key.display) to wake and open the mic.")

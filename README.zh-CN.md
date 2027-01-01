@@ -12,7 +12,7 @@
 
 <p align="center"><a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Stars&color=1D4ED8&labelColor=18181B" alt="GitHub Stars" /></a> <a href="https://github.com/starixs/StarDive/network/members"><img src="https://img.shields.io/github/forks/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Forks&color=334155&labelColor=18181B" alt="GitHub Forks" /></a> <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/commit-activity/w/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Commits&color=0F766E&labelColor=18181B" alt="Commit Activity" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/last-commit/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Last%20Commit&color=334155&labelColor=18181B" alt="Last Commit" /></a></p>
 
-<p align="center"><a href="https://github.com/starixs/StarDive/releases"><img src="https://img.shields.io/badge/Release-v0.0.34-1D4ED8?style=flat-square&logo=github&logoColor=white&labelColor=18181B" alt="Release v0.0.34" /></a> <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D4ED8?style=flat-square&logo=apple&logoColor=white&labelColor=18181B" alt="macOS 14+ Apple Silicon" /> <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1D4ED8?style=flat-square&logo=windows11&logoColor=white&labelColor=18181B" alt="Windows 10/11 x64" /> <a href="NOTICE.md"><img src="https://img.shields.io/badge/License-PolyForm%20NC%20%2B%20MIT-0F766E?style=flat-square&logo=opensourceinitiative&logoColor=white&labelColor=18181B" alt="License" /></a></p>
+<p align="center"><a href="https://github.com/starixs/StarDive/releases"><img src="https://img.shields.io/badge/Release-v0.0.35-1D4ED8?style=flat-square&logo=github&logoColor=white&labelColor=18181B" alt="Release v0.0.35" /></a> <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D4ED8?style=flat-square&logo=apple&logoColor=white&labelColor=18181B" alt="macOS 14+ Apple Silicon" /> <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1D4ED8?style=flat-square&logo=windows11&logoColor=white&labelColor=18181B" alt="Windows 10/11 x64" /> <a href="NOTICE.md"><img src="https://img.shields.io/badge/License-PolyForm%20NC%20%2B%20MIT-0F766E?style=flat-square&logo=opensourceinitiative&logoColor=white&labelColor=18181B" alt="License" /></a></p>
 
 <p align="center"><a href="https://stardive.cc/download/"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD%E6%A1%8C%E9%9D%A2%E7%89%88-macOS%20%C2%B7%20Windows-1D4ED8?style=for-the-badge&logo=apple&logoColor=white&labelColor=111827" height="34" alt="下载桌面版" /></a> <a href="DOUBAO.zh-CN.md"><img src="https://img.shields.io/badge/%E9%A6%96%E6%AC%A1%E8%AE%BE%E7%BD%AE-Quick%20Start-18181B?style=for-the-badge&logo=readthedocs&logoColor=white&labelColor=334155" height="34" alt="首次设置" /></a> <a href="https://github.com/starixs/StarDive/discussions"><img src="https://img.shields.io/badge/GitHub-Discussions-0F766E?style=for-the-badge&logo=github&logoColor=white&labelColor=18181B" height="34" alt="GitHub Discussions" /></a> <a href="#community"><img src="https://img.shields.io/badge/QQ-%E4%BA%A4%E6%B5%81%E7%BE%A4-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white&labelColor=18181B" height="34" alt="QQ 交流群" /></a> <a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=for-the-badge&logo=github&logoColor=white&label=GitHub%20Stars&color=1D4ED8&labelColor=18181B" height="34" alt="Star on GitHub" /></a></p>
 
@@ -145,7 +145,7 @@
 | **本地服务** | 原生支持 **Ollama / LM Studio / llama-server / vLLM**、任意 OpenAI 兼容 `/v1` 接口（免 Key 可选）及 **ChatGPT 订阅（经 Codex CLI）** | 固定走锐识规划模型，免配置本地推理环境 |
 | **计费方式** | 按你自选的云端服务商计费，本地模型零费用 | 按锐识账号积分计费 |
 | **语音方案** | 支持自备密钥按句/实时识别、本机单次转写（**Qwen3-ASR / SenseVoice / 本机 Whisper**）或文字指令 | 支持**豆包实时音视频**与**千问实时语音**（开箱即用，无需本机转写配置） |
-| **获取方式** | `git clone` 后本地执行 `make app`（Mac，稳定签名免反复授权）或 [Windows 源码构建](clients/windows-app/README.md) | [macOS DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) / Homebrew / 一键脚本，或 [Windows EXE](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.29) |
+| **获取方式** | `git clone` 后本地执行 `make app`（Mac，稳定签名免反复授权）或 [Windows 源码构建](clients/windows-app/README.md) | [macOS DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) / Homebrew / 一键脚本，或 [Windows EXE](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.34) |
 | **推荐人群** | 开发者、已有 API Key / 本地模型用户、需要二次开发或私有接口的极客 | 希望 1 分钟开箱体验中文实时语音桌面控制的普通用户 |
 
 ---
@@ -206,7 +206,7 @@ StarDive 提供两种执行模式，默认 **前台（Drive）** 模式直接操
 | 平台 | 入口与交付物 | 支持范围与说明 |
 |---|---|---|
 | **macOS 14+ (Apple 芯片)** | [下载 Mac 版 DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · Homebrew · 一键脚本 · `StarDive.app` | 菜单栏、Agent Island、实时语音、单屏严格隔离与后台/前台原生执行；**Intel Mac（macOS 14+）适配计划 2027 年 1 月启动** |
-| **Windows 10 / 11 x64** | [GitHub Release (EXE)](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.29) · [官方下载页](https://stardive.cc/download/) · [源码构建](clients/windows-app/README.md) | 语音浮窗、3 步引导与 10 秒声纹、后台与前台双模式操作（核对主分支新版，旧版 0.0.6 不支持锐识账号） |
+| **Windows 10 / 11 x64** | [GitHub Release (EXE)](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.34) · [官方下载页](https://stardive.cc/download/) · [源码构建](clients/windows-app/README.md) | 语音浮窗、3 步引导与 10 秒声纹、后台与前台双模式操作（核对主分支新版，旧版 0.0.6 不支持锐识账号） |
 | **Windows 命令行版** | [`stardive-windows.exe`（MSI）](clients/windows/README.md) | 仅提供终端入口（不含语音浮窗），支持单屏后台/前台命令行执行 |
 
 <details open>
@@ -264,7 +264,7 @@ make app && make open
 
 <blockquote>
 
-- **千问实时语音（macOS / Windows）**：开通后确认共享并开启监听，可在多步任务中直接改口并支持打字指令混用，断线自动退避重连。
+- **千问实时语音（macOS / Windows）**：开通后确认共享并开启聆听，可在多步任务中直接改口并支持打字指令混用，断线自动退避重连。
 - **豆包实时音视频（macOS）**：本机检测到语音才连接转发所选画面与音频（含开口前最多半秒缓冲），按时长计费；静默约 5 秒自动断开云端并保留桌面会话，点小岛麦克风按钮「暂停聆听」（或按收音快捷键 / 双击 `Esc`）即可立即停传。
 - **本机离线转写与隐私停麦**：在「设置 → 语音」可切换 **SenseVoice / Qwen3-ASR / 本机 Whisper** 将录音留在本地；锁屏、息屏、切换用户或静默 5 分钟自动停麦，单独说「停一下」或双击 `Esc` 立即取消任务。
 - **单屏严格隔离（macOS / Windows）**：在「设置 → 隐私与共享」选择要共享的单一屏幕（支持「开始共享时鼠标所在屏幕」或指定具体显示器），会话全程只观察并操作所选屏幕，未共享屏幕的画面、指针、焦点与输入全部隔离。
@@ -341,7 +341,7 @@ FREEFALL_PROVIDER=ollama:qwen3-vl:4b-instruct .venv/bin/stardive mcp
 </td>
 <td align="center" width="66%" valign="middle">
   <p><strong>Contributors · 社区贡献者</strong> &nbsp; <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" valign="middle" /></a></p>
-  <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://contrib.rocks/image?repo=starixs/StarDive&max=60&columns=9&v=0.0.34" alt="StarDive Contributors" width="100%" /></a><br /><br />
+  <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://contrib.rocks/image?repo=starixs/StarDive&max=60&columns=9&v=0.0.35" alt="StarDive Contributors" width="100%" /></a><br /><br />
   <sub>感谢每一位提交代码、修复与建议的开发者 · <a href="https://github.com/starixs/StarDive/graphs/contributors">完整名单</a> · <a href="CONTRIBUTING.md">加入共建</a></sub>
 </td>
 </tr>
@@ -372,7 +372,7 @@ Starixs 在本仓库新增的 StarDive 原创代码与改动采用 [PolyForm Non
 
 <blockquote>
 
-- **[main](https://github.com/starixs/StarDive/tree/main)** 为 StarDive 0.0.34；参见 [设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md) 和 [实现核对表](docs/design/implementation.md)。
+- **[main](https://github.com/starixs/StarDive/tree/main)** 为 StarDive 0.0.35；参见 [设计规范](docs/design/README.md)、[控件与样式清单](docs/design/inventory.md) 和 [实现核对表](docs/design/implementation.md)。
 - **[base](https://github.com/starixs/StarDive/tree/base)** 保留界面重构前的 `0.6.0` 基线；**[0.5.4 及更早版本](https://github.com/starixs/StarDive/tree/6cef0d7097869ab5fb561db0526790f887a751a3)** 保留早期实验记录（[原始基准报告](BENCHMARKS.md) 与 [整合记录](docs/base/upstream.md) 仅对应其历史环境）。
 - 感谢早期上游社区及所有贡献者；StarDive 由 [@jiangjiangshishi123](https://github.com/jiangjiangshishi123) 发起并由 Starixs 团队与社区独立持续演进。品牌名称仅作兼容性说明。
 

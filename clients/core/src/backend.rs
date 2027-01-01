@@ -14,6 +14,17 @@ use crate::tile_diff::TileDiffSummary;
 /// (1:1 with macOS `SecureFieldMask` hold-frame) without ending the session.
 pub const CAPTURE_FRAME_HELD: &str = "capture: frame_held";
 
+/// Structural `observed.reason` value emitted when a foreground Drive pointer
+/// command hits a blocking StarDive window (non-pass-through own UI such as
+/// Settings, an actively user-dragged Agent Island, or failed overlay
+/// pass-through), aligned 1:1 with macOS `ClientSession.swift` / `Executor.swift`.
+pub const OWN_FLOATING_WINDOW_REASON: &str = "own_floating_window";
+
+/// Internal error sentinel returned by Windows Drive pointer checks so
+/// [`crate::session`] normalizes zero-delivery wire receipts to
+/// `error: "off_target_window"` with `observed.reason = "own_floating_window"`.
+pub const OFF_TARGET_OWN_FLOATING_WINDOW: &str = "off_target_window: own_floating_window";
+
 /// Conservative capture timestamp reported by a backend for its last
 /// single-window frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +305,12 @@ pub trait Input {
         "unknown"
     }
 
+    /// Notify the input backend of the current active task ID (`None` when idle).
+    /// Implementations that scope `open` state (such as last opened browser for
+    /// follow-up URLs) to the active task clear that state whenever the task ID
+    /// changes or becomes `None` (1:1 with macOS `ClientSession.activeTaskID`).
+    fn set_task_id(&mut self, _task_id: Option<&str>) {}
+
     /// Resolve a screen point to a single process for a background batch.
     fn screen_background(&self) -> bool {
         false
@@ -339,16 +356,38 @@ pub trait Input {
     fn take_posted_via(&mut self) -> Option<&'static str> {
         None
     }
+    /// Take the resolved target bundle / executable identity (`opened_bundle`,
+    /// e.g. `chrome.exe` or UWP AUMID) of the last successful `open_app`,
+    /// clearing it so it cannot be reused by a later command (1:1 with macOS
+    /// `Executor.open` `observed["opened_bundle"]`).
+    fn take_opened_bundle(&mut self) -> Option<String> {
+        None
+    }
     /// Take whether the last foreground Drive `type` command was verified by
     /// a content-free single-element UIA value readback (`#721`), clearing the
     /// flag so it can never be reused by a later command.
     fn take_drive_type_verified(&mut self) -> bool {
         false
     }
+    /// Take the quit outcome (`"exited"` or `"dialog_shown"`) observed for the
+    /// last foreground Drive quit chord (`Alt+F4`), clearing it so it cannot be
+    /// reused by a later command (1:1 with macOS `Executor.quitReceipt`).
+    fn take_quit_outcome(&mut self) -> Option<&'static str> {
+        None
+    }
     /// Structural target app identity `(target_bundle, target_app)` of the last
     /// Background mode dispatch (executable basename / AUMID, never field text).
     fn last_background_target(&self) -> Option<(String, String)> {
         None
+    }
+    /// True when a foreground Drive pointer command hits a blocking StarDive
+    /// window that cannot be passed through (a non-pass-through own window such
+    /// as Settings, an actively user-dragged Agent Island, or an overlay whose
+    /// pass-through dispatcher is unavailable), aligned 1:1 with macOS
+    /// `Executor.driveHitsBlockingOwnWindow`. Registered non-dragging floating
+    /// overlays (`island`, `answer`, `confirm`, `pinned`) are NOT blocking.
+    fn hits_blocking_own_window(&self, _events: &[PlannedEvent]) -> bool {
+        false
     }
 }
 

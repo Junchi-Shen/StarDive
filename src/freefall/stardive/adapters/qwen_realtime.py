@@ -10,12 +10,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 import logging
 import os
 import re
 import ssl
 import time
+import unicodedata
 import weakref
 from contextlib import suppress
 from dataclasses import dataclass
@@ -24,7 +26,8 @@ from typing import AsyncIterator, Awaitable, Callable
 import certifi
 from websockets.asyncio.client import ClientConnection
 
-from websockets.exceptions import ConnectionClosed, InvalidStatus
+from websockets.exceptions import ConnectionClosed, ConnectionClosedError, InvalidStatus
+from websockets.frames import Close
 
 from freefall import raixis_auth
 from freefall.config import ws_proxy
@@ -36,8 +39,10 @@ from freefall.providers._http import (
     ws_send_bounded,
 )
 from freefall.providers.base import ProviderError
+from freefall.redact import MARK as REDACT_MARK
+from freefall.server.action_approval import sensitive_intent as is_sensitive_intent
 from freefall.stardive.audio import CHUNK_BYTES, wait_for_qwen_session
-from freefall.stardive.context import ContextManager
+from freefall.stardive.context import ContextManager, contains_sensitive_secret, sanitize_memory_text
 from freefall.stardive.vision import REALTIME_MAX_IMAGE_BYTES, ScaledFrame, ensure_realtime_image_cap
 from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
 
@@ -49,6 +54,22 @@ _AUTHORIZATION_TTL_S = 300
 hosted_connect = ws_connect
 WireObserver = Callable[[int, str, str | bytes], None]
 _MAX_GOAL_PCM = 16000 * 2 * 20  # 20 s of mono PCM16
+
+
+def _sanitize_pinned_voice_transcript(raw: str) -> str:
+    """Defense-in-depth sanitizer preventing secrets/sensitive speech or annotation breakout."""
+    text = " ".join((raw or "").split()).strip()
+    if not text or contains_sensitive_secret(text) or is_sensitive_intent(text):
+        return ""
+    cleaned = " ".join(sanitize_memory_text(text).split()).strip()
+    if not cleaned or REDACT_MARK in cleaned:
+        return ""
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) not in ("Cc", "Cf"))
+    cleaned = cleaned.replace("[", "(").replace("]", ")")
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned or contains_sensitive_secret(cleaned) or is_sensitive_intent(cleaned):
+        return ""
+    return cleaned[:240]
 
 
 @dataclass
@@ -200,11 +221,12 @@ def fatal_hosted_status(exc: BaseException) -> int | None:
             return status
         if status in _FATAL_HOSTED_WS_CODES:
             return status - 4000
+        return None
     if isinstance(exc, HostedError):
         msg = str(exc)
         if any(k in msg for k in ("积分不足", "欠费")):
             return 402
-        if any(k in msg for k in ("登录", "未登录")):
+        if any(k in msg for k in ("未登录", "请先登录", "登录已过期", "请重新登录", "登录失效")):
             return 401
         if "未开通" in msg or "开通" in msg:
             return 403
@@ -232,8 +254,23 @@ def fatal_telemetry_status(error: object) -> int | None:
     return None
 
 
+_TRANSIENT_HOSTED_STATUS_CODES = frozenset({500, 502, 503, 504, 4500, 4502, 4503, 4504})
+
+
 def is_fatal_hosted_error(exc: BaseException) -> bool:
     return fatal_hosted_status(exc) is not None
+
+
+def is_transient_hosted_error(exc: BaseException) -> bool:
+    """Return True for non-fatal hosted transport/5xx errors safe to retry before sending side effects."""
+    if not isinstance(exc, HostedError):
+        return False
+    if fatal_hosted_status(exc) is not None:
+        return False
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, bool):
+        return False
+    return status is None or status in _TRANSIENT_HOSTED_STATUS_CODES
 
 
 def hosted_error_event_code(status: int | None) -> str:
@@ -259,7 +296,7 @@ def hosted_error(exc: Exception) -> str:
     return {
         400: "锐识实时语音请求无效，请更新客户端或稍后重试。",
         401: "锐识登录已过期，请重新登录。",
-        402: "锐识积分不足，请充值后恢复监听。",
+        402: "锐识积分不足，请充值后恢复聆听。",
         403: "请确认锐识账号已开通千问实时语音。",
         422: "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。",
         429: "锐识实时请求过于频繁，请稍后重试。",
@@ -269,10 +306,10 @@ def hosted_error(exc: Exception) -> str:
         504: "锐识实时服务暂不可用，请稍后重试。",
         4400: "锐识实时语音请求无效，请更新客户端或稍后重试。",
         4401: "锐识登录已过期，请重新登录。",
-        4402: "锐识积分不足，请充值后恢复监听。",
+        4402: "锐识积分不足，请充值后恢复聆听。",
         4403: "请确认锐识账号已开通千问实时语音。",
         4422: "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。",
-        4429: "锐识实时连接过多，请关闭其他监听后重试。",
+        4429: "锐识实时连接过多，请关闭其他聆听后重试。",
         4500: "锐识实时服务暂不可用，请稍后重试。",
         4502: "锐识实时服务暂不可用，请稍后重试。",
         4503: "锐识实时服务暂不可用，请稍后重试。",
@@ -366,7 +403,7 @@ def realtime_error_message(error: object, *, hosted: bool = False) -> str:
     if status == 429:
         return "锐识实时请求过于频繁，请稍后重试。" if hosted else "千问实时请求过于频繁，请稍后重试。"
     if status == 402:
-        return "锐识积分不足，请充值后恢复监听。" if hosted else "千问账户欠费或额度不足，请充值后再试。"
+        return "锐识积分不足，请充值后恢复聆听。" if hosted else "千问账户欠费或额度不足，请充值后再试。"
     if any(k in code for k in ("data_inspection", "datainspection", "content_filter", "safety", "inappropriate")):
         return "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。"
     if any(k in code for k in ("modelnotfound", "invalid_model", "model_not_found", "404")):
@@ -588,8 +625,52 @@ class _ObservedSocket:
         await self._ws.close()
 
 
+def _ws_close_code(ws: object | None) -> int | None:
+    """Return integer WebSocket close code if present on a socket or _ObservedSocket wrapper."""
+    while isinstance(ws, _ObservedSocket):
+        ws = ws._ws
+    if ws is None:
+        return None
+    code = getattr(ws, "close_code", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        return int(code)
+    return None
+
+
+def _ws_is_closed(ws: object | None) -> bool:
+    """Return True if a websocket (or _ObservedSocket wrapper) is already closed or closing."""
+    while isinstance(ws, _ObservedSocket):
+        ws = ws._ws
+    if ws is None:
+        return True
+    if _ws_close_code(ws) is not None:
+        return True
+    if getattr(ws, "closed", False) is True:
+        return True
+    state = getattr(ws, "state", None)
+    if state is not None:
+        name = getattr(state, "name", None)
+        if isinstance(name, str) and name.upper() in ("CLOSED", "CLOSING"):
+            return True
+        if str(state).upper().split(".")[-1] in ("CLOSED", "CLOSING"):
+            return True
+    transport = getattr(ws, "transport", None)
+    is_closing = getattr(transport, "is_closing", None)
+    if callable(is_closing) and not inspect.iscoroutinefunction(is_closing):
+        with suppress(Exception):
+            closing = is_closing()
+            if inspect.iscoroutine(closing):
+                closing.close()
+            elif closing is True:
+                return True
+    return False
+
+
 class QwenRealtimeAdapter(ModelSessionAdapter):
     arch = "realtime_ws"
+    _ws_observed_image_tokens: int = 0
+    _ws_base_compactions: int | None = None
+    _ws_clean_resets: int = 0
 
     def __init__(
         self,
@@ -637,6 +718,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self.active_vad_type: str | None = None
         self._sent_any_audio = False
         self._ws_turn_items: list[_WsTurn] = []
+        self._ws_seen_item_ids: set[str] = set()
         self._goal_item_id: str | None = None
         self._pinned_audio_item_id: str | None = None
         self._stale_pinned_ids: list[str] = []
@@ -648,6 +730,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._goal_context: weakref.ref[ContextManager] | None = None
         self._goal_step: int = 0
         self._ws_pruned_items: int = 0
+        self._ws_observed_image_tokens: int = 0
+        self._ws_base_compactions: int | None = None
+        self._ws_clean_resets: int = 0
         self._prestreamed = bytearray()
         self._recovery_allowed: bool = True
         self._hydrated_recovered: bool = False
@@ -681,12 +766,19 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             self._stale_pinned_ids.append(self._goal_item_id)
             self._goal_item_id = None
 
+    def needs_clean_reset_for_independent_turn(self) -> bool:
+        """True when the open WS has server-retained image tokens that `item.delete` cannot clear."""
+        return self._ws is not None and getattr(self, "_ws_observed_image_tokens", 0) > 0
+
     def _reset_socket_state(self, *, preserve_goal: bool = False) -> None:
         self._sent_any_audio = False
         self._acked_system_prompt = None
         self._acked_turn_detection = None
         self._acked_transcription = None
         self._ws_turn_items.clear()
+        self._ws_observed_image_tokens = 0
+        self._ws_base_compactions = None
+        self._ws_seen_item_ids.clear()
         self._goal_item_id = None
         self._pinned_audio_item_id = None
         self._stale_pinned_ids.clear()
@@ -724,12 +816,28 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         norm_vad = normalize_native_vad(vad_type) or "semantic_vad_ec"
         async with self._session_lock:
             self._system_prompt = system_prompt
+            if self._ws is not None and _ws_is_closed(self._ws):
+                _log.info("qwen_native_vad_retiring_closed_socket")
+                await self._retire_socket(abort=True, preserve_goal=True)
             if self._ws is None:
                 await self._open_session(system_prompt, vad_type=norm_vad, enable_transcription=enable_transcription)
                 return
             if self._prestreamed:
-                with suppress(Exception):
+                ws = self._ws
+                try:
                     await self.clear_live_audio()
+                except asyncio.CancelledError:
+                    if self._ws is ws:
+                        await self._retire_socket(abort=True, preserve_goal=False)
+                    raise
+                except Exception as exc:
+                    refusal, status = await self._retire_on_native_vad_error(ws, exc, stage="append")
+                    if self.hosted_session is not None and (refusal is not None or status is not None):
+                        if refusal is not None and refusal is not exc:
+                            raise refusal from None
+                        raise
+            if self._ws is not None and _ws_is_closed(self._ws):
+                await self._retire_socket(abort=True, preserve_goal=True)
             if self._ws is None:
                 await self._open_session(system_prompt, vad_type=norm_vad, enable_transcription=enable_transcription)
                 return
@@ -1286,7 +1394,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         if ws is None:
             context.retire_previous_items = False
             self._ws_turn_items.clear()
+            self._ws_base_compactions = None
             self._stale_pinned_ids.clear()
+            return
+        if self.needs_clean_reset_for_independent_turn():
+            context.retire_previous_items = False
+            self._ws_clean_resets = int(getattr(self, "_ws_clean_resets", 0) or 0) + 1
+            await self.retire_socket(abort=False, preserve_goal=False)
             return
         deleting: set[str] = set()
         try:
@@ -1317,6 +1431,24 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     self._ws_pruned_items += 1
                     deleting.add(iid)
         self._ws_turn_items.clear()
+        self._ws_base_compactions = context.compactions
+
+    async def _retire_on_native_vad_error(
+        self,
+        ws: ClientConnection | _ObservedSocket | None,
+        exc: Exception,
+        *,
+        stage: str = "append",
+    ) -> tuple[GatewayRefusal | None, int | None]:
+        """Classify a native-VAD socket error, clear stale auth on 401/403, and retire ws if still active."""
+        refusal = _refusal(exc, stage) if self.hosted_session is not None else None
+        status = fatal_hosted_status(refusal or exc)
+        preserve_goal = status not in (401, 403)
+        if status in (401, 403):
+            self._authorization = None
+        if ws is not None and self._ws is ws:
+            await self._retire_socket(abort=True, preserve_goal=preserve_goal)
+        return refusal, status
 
     async def prepare_native_vad_turn(
         self,
@@ -1328,184 +1460,237 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
     ) -> dict[str, object]:
         """Prune hot WS window, handle goal pinning, and send any needed context text before audio."""
         ws = self._ws
-        if ws is None:
+        if ws is None or _ws_is_closed(ws):
+            if ws is not None:
+                close_code = _ws_close_code(ws)
+                if close_code is not None:
+                    closed_exc = ConnectionClosedError(Close(close_code, ""), None, None)
+                    refusal, _ = await self._retire_on_native_vad_error(ws, closed_exc, stage="append")
+                    if refusal is not None:
+                        raise refusal from None
+                    raise closed_exc
+                if self._ws is ws:
+                    await self._retire_socket(abort=True, preserve_goal=True)
             raise ConnectionError("native VAD socket not open")
-        window_enabled = self.max_hot_ws_turns is not None and self.max_hot_ws_turns > 0
-        ctx_step = int(getattr(context, "step_count", 0))
-        if self._goal_context is not None and (self._goal_context() is not context or ctx_step < self._goal_step):
-            self._clear_voice_goal()
-            self._hydrated_recovered = False
-        hydrated_recover = bool(getattr(context, "hydrated", False)) and not self._hydrated_recovered
-        same_context = self._goal_context is None or self._goal_context() is context
-        has_pinned_goal = bool(self._pinned_voice_pcm or self._pinned_voice_transcript)
-        reopened = (
-            not self._ws_turn_items
-            and self._recovery_allowed
-            and (
-                (ctx_step > 1 and (bool(self._active_voice_goal) or has_pinned_goal or same_context))
-                or (ctx_step >= 1 and has_pinned_goal)
-                or hydrated_recover
-            )
-        )
-        deleting: set[str] = set()
-        await self._retire_previous_voice_items(ws, context, deleting)
-        if window_enabled and self._stale_pinned_ids:
-            for stale_id in self._stale_pinned_ids:
-                await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": stale_id}))
-                self._ws_pruned_items += 1
-                deleting.add(stale_id)
-            self._stale_pinned_ids.clear()
-        if not steering and not preserve_paused_goal:
-            self._clear_voice_goal()
-            for turn in self._ws_turn_items:
-                turn.is_voice_source = False
-            if window_enabled and self._goal_item_id:
-                await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id}))
-                self._ws_pruned_items += 1
-                deleting.add(self._goal_item_id)
-                self._goal_item_id = None
-            if window_enabled and self._pinned_audio_item_id:
-                await self._ws_send(
-                    ws, json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id})
-                )
-                self._ws_pruned_items += 1
-                deleting.add(self._pinned_audio_item_id)
-                self._pinned_audio_item_id = None
-        elif self.prune_high_water:
-            for turn in self._ws_turn_items:
-                if turn.is_voice_source and turn.audio_item_id:
-                    turn.preserve_audio_order = True
-
-        sent_snapshot_key = ""
-        sent_live_key: str | None = None
-        sent_dialogue_key: str | None = None
-        sent_ltm_key: str | None = None
-        urgent_keys: frozenset[str] = frozenset()
-        preamble_parts: list[str] = []
-        if window_enabled:
-            assert self.max_hot_ws_turns is not None
-            high = self.prune_high_water or self.max_hot_ws_turns + 1
-            pruning = len(self._ws_turn_items) >= high
-            evicted = []
-            if pruning:
-                evicted = self._ws_turn_items[: -self.max_hot_ws_turns]
-                del self._ws_turn_items[: -self.max_hot_ws_turns]
-            for old_turn in evicted:
-                voice_source = (
-                    old_turn.is_voice_source and not self._active_voice_goal and self._pinned_audio_item_id is None
-                )
-                if voice_source and old_turn.audio_item_id:
-                    self._pinned_audio_item_id = old_turn.audio_item_id
-                if old_turn.is_voice_source:
-                    self._active_voice_source_in_window = False
-                for oid in old_turn.item_ids:
-                    if oid == self._pinned_audio_item_id:
-                        continue
-                    await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": oid}))
-                    self._ws_pruned_items += 1
-                    deleting.add(oid)
-            previous = self._ws_turn_items[-1] if self._ws_turn_items else None
-            compacted = context.compactions != (previous.compactions if previous else 0)
-            snapshot = ""
-            if pruning or reopened or compacted:
-                if reopened and hasattr(context, "build_recovery_packet"):
-                    snapshot = context.build_recovery_packet()
-                else:
-                    try:
-                        snapshot = context.live_snapshot(include_compacted=True, include_history_index=True)
-                    except TypeError:
-                        snapshot = context.live_snapshot()
-                cur_key = (
-                    context.snapshot_durable_key(snapshot)
-                    if hasattr(context, "snapshot_durable_key")
-                    else _snapshot_memory_key(snapshot)
-                )
-                last_snap_key = next((t.snapshot_key for t in reversed(self._ws_turn_items) if t.snapshot_key), "")
-                if snapshot and (reopened or last_snap_key != cur_key):
-                    sent_snapshot_key = cur_key
-                else:
-                    snapshot = ""
-            floor = getattr(context, "voice_floor", None)
-            failures = {k: f for k, f in context.snapshot_failures().items() if floor is None or f.step_id > floor}
-            steering_notes = [
-                f"[step {n.step_id}] {n.text}" for n in context.steering_notes if floor is None or n.step_id > floor
-            ]
-            urgent_keys = frozenset(failures).union(steering_notes)
-            pending = urgent_keys - previous.urgent_keys if previous else urgent_keys
-            if pending and not snapshot:
-                updates = []
-                new_notes = [note for note in steering_notes if note in pending]
-                new_failures = [f.format_line() for key, f in failures.items() if key in pending]
-                if new_notes:
-                    updates.append("Steering notes: " + " | ".join(new_notes))
-                if new_failures:
-                    updates.append(
-                        "Failed actions & avoid zones (do not repeat same failed area):\n" + "\n".join(new_failures)
-                    )
-                snapshot = "\n".join(updates)
-            if snapshot:
-                preamble_parts.append(snapshot)
-        elif reopened and hasattr(context, "build_recovery_packet"):
-            snapshot = context.build_recovery_packet()
-            if snapshot:
-                preamble_parts.append(snapshot)
-
-        if self.live_context:
-            extra = self.live_context()
-            key = hashlib.sha256(extra.encode()).hexdigest() if extra else ""
-            last_key = next(
-                (t.live_context_key for t in reversed(self._ws_turn_items) if t.live_context_key is not None), ""
-            )
-            if key != last_key:
-                sent_live_key = key
-                preamble_parts.append(
-                    "[Current preferences and app notes replace earlier ones.]\n" + (extra or "(none)")
-                )
-
-        if hasattr(context, "recent_dialogue_block"):
-            dialogue_block = context.recent_dialogue_block()
-            dkey = hashlib.sha256(dialogue_block.encode()).hexdigest() if dialogue_block else ""
-            last_dkey = next((t.dialogue_key for t in reversed(self._ws_turn_items) if t.dialogue_key is not None), "")
-            if dkey and dkey != last_dkey:
-                sent_dialogue_key = dkey
-                preamble_parts.append(dialogue_block)
-
-        if hasattr(context, "long_term_memory_block"):
-            ltm_block = context.long_term_memory_block()
-            lkey = hashlib.sha256(ltm_block.encode()).hexdigest() if ltm_block else ""
-            last_lkey = next((t.ltm_key for t in reversed(self._ws_turn_items) if t.ltm_key is not None), "")
-            if lkey and lkey != last_lkey:
-                sent_ltm_key = lkey
-                preamble_parts.append(ltm_block)
-
         if (
-            reopened
-            and (steering or preserve_paused_goal)
-            and not self._active_voice_goal
-            and self._pinned_voice_transcript
+            not steering
+            and not preserve_paused_goal
+            and getattr(context, "retire_previous_items", False)
+            and self.needs_clean_reset_for_independent_turn()
         ):
-            preamble_parts.append(
-                f"[Earlier voice goal before interruption/pause (in-memory context): {self._pinned_voice_transcript}]"
+            if self._resolved_vad_for is not None:
+                vad_type, enable_transcription = self._resolved_vad_for
+            else:
+                vad_type = self.active_vad_type or "semantic_vad_ec"
+                enable_transcription = bool(self._acked_transcription)
+            prompt = self._system_prompt or context.system_prompt
+            self._ws_clean_resets = int(getattr(self, "_ws_clean_resets", 0) or 0) + 1
+            await self.retire_socket(abort=False, preserve_goal=False)
+            await self.open_native_vad(
+                prompt,
+                vad_type=vad_type,
+                enable_transcription=enable_transcription,
             )
+            ws = self._ws
+            if ws is None:
+                raise ConnectionError("native VAD socket not open")
+            context.retire_previous_items = False
+        try:
+            window_enabled = self.max_hot_ws_turns is not None and self.max_hot_ws_turns > 0
+            ctx_step = int(getattr(context, "step_count", 0))
+            if self._goal_context is not None and (self._goal_context() is not context or ctx_step < self._goal_step):
+                self._clear_voice_goal()
+                self._hydrated_recovered = False
+            hydrated_recover = bool(getattr(context, "hydrated", False)) and not self._hydrated_recovered
+            same_context = self._goal_context is None or self._goal_context() is context
+            has_pinned_goal = bool(self._pinned_voice_pcm or self._pinned_voice_transcript)
+            reopened = (
+                not self._ws_turn_items
+                and self._recovery_allowed
+                and (
+                    (ctx_step > 1 and (bool(self._active_voice_goal) or has_pinned_goal or same_context))
+                    or (ctx_step >= 1 and has_pinned_goal)
+                    or hydrated_recover
+                )
+            )
+            deleting: set[str] = set()
+            await self._retire_previous_voice_items(ws, context, deleting)
+            if window_enabled and self._stale_pinned_ids:
+                for stale_id in self._stale_pinned_ids:
+                    await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": stale_id}))
+                    self._ws_pruned_items += 1
+                    deleting.add(stale_id)
+                self._stale_pinned_ids.clear()
+            if not steering and not preserve_paused_goal:
+                self._clear_voice_goal()
+                for turn in self._ws_turn_items:
+                    turn.is_voice_source = False
+                if window_enabled and self._goal_item_id:
+                    await self._ws_send(
+                        ws, json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id})
+                    )
+                    self._ws_pruned_items += 1
+                    deleting.add(self._goal_item_id)
+                    self._goal_item_id = None
+                if window_enabled and self._pinned_audio_item_id:
+                    await self._ws_send(
+                        ws, json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id})
+                    )
+                    self._ws_pruned_items += 1
+                    deleting.add(self._pinned_audio_item_id)
+                    self._pinned_audio_item_id = None
+            elif self.prune_high_water:
+                for turn in self._ws_turn_items:
+                    if turn.is_voice_source and turn.audio_item_id:
+                        turn.preserve_audio_order = True
 
-        if extra_text.strip():
-            preamble_parts.append(extra_text.strip())
+            sent_snapshot_key = ""
+            sent_live_key: str | None = None
+            sent_dialogue_key: str | None = None
+            sent_ltm_key: str | None = None
+            urgent_keys: frozenset[str] = frozenset()
+            preamble_parts: list[str] = []
+            if window_enabled:
+                assert self.max_hot_ws_turns is not None
+                high = self.prune_high_water or self.max_hot_ws_turns + 1
+                pruning = len(self._ws_turn_items) >= high
+                evicted = []
+                if pruning:
+                    evicted = self._ws_turn_items[: -self.max_hot_ws_turns]
+                    del self._ws_turn_items[: -self.max_hot_ws_turns]
+                for old_turn in evicted:
+                    voice_source = (
+                        old_turn.is_voice_source and not self._active_voice_goal and self._pinned_audio_item_id is None
+                    )
+                    if voice_source and old_turn.audio_item_id:
+                        self._pinned_audio_item_id = old_turn.audio_item_id
+                    if old_turn.is_voice_source:
+                        self._active_voice_source_in_window = False
+                    for oid in old_turn.item_ids:
+                        if oid == self._pinned_audio_item_id:
+                            continue
+                        await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": oid}))
+                        self._ws_pruned_items += 1
+                        deleting.add(oid)
+                previous = self._ws_turn_items[-1] if self._ws_turn_items else None
+                if previous is None and self._ws_base_compactions is None:
+                    self._ws_base_compactions = context.compactions
+                compacted = context.compactions != (previous.compactions if previous else self._ws_base_compactions)
+                snapshot = ""
+                if pruning or reopened or compacted:
+                    if reopened and hasattr(context, "build_recovery_packet"):
+                        snapshot = context.build_recovery_packet()
+                    else:
+                        try:
+                            snapshot = context.live_snapshot(include_compacted=True, include_history_index=True)
+                        except TypeError:
+                            snapshot = context.live_snapshot()
+                    cur_key = (
+                        context.snapshot_durable_key(snapshot)
+                        if hasattr(context, "snapshot_durable_key")
+                        else _snapshot_memory_key(snapshot)
+                    )
+                    last_snap_key = next((t.snapshot_key for t in reversed(self._ws_turn_items) if t.snapshot_key), "")
+                    if snapshot and (reopened or last_snap_key != cur_key):
+                        sent_snapshot_key = cur_key
+                    else:
+                        snapshot = ""
+                floor = getattr(context, "voice_floor", None)
+                failures = {k: f for k, f in context.snapshot_failures().items() if floor is None or f.step_id > floor}
+                steering_notes = [
+                    f"[step {n.step_id}] {n.text}" for n in context.steering_notes if floor is None or n.step_id > floor
+                ]
+                urgent_keys = frozenset(failures).union(steering_notes)
+                pending = urgent_keys - previous.urgent_keys if previous else urgent_keys
+                if pending and not snapshot:
+                    updates = []
+                    new_notes = [note for note in steering_notes if note in pending]
+                    new_failures = [f.format_line() for key, f in failures.items() if key in pending]
+                    if new_notes:
+                        updates.append("Steering notes: " + " | ".join(new_notes))
+                    if new_failures:
+                        updates.append(
+                            "Failed actions & avoid zones (do not repeat same failed area):\n" + "\n".join(new_failures)
+                        )
+                    snapshot = "\n".join(updates)
+                if snapshot:
+                    preamble_parts.append(snapshot)
+            elif reopened and hasattr(context, "build_recovery_packet"):
+                snapshot = context.build_recovery_packet()
+                if snapshot:
+                    preamble_parts.append(snapshot)
 
-        if preamble_parts:
-            await self.push_native_vad_text("\n".join(preamble_parts))
+            if self.live_context:
+                extra = self.live_context()
+                key = hashlib.sha256(extra.encode()).hexdigest() if extra else ""
+                last_key = next(
+                    (t.live_context_key for t in reversed(self._ws_turn_items) if t.live_context_key is not None), ""
+                )
+                if key != last_key:
+                    sent_live_key = key
+                    preamble_parts.append(
+                        "[Current preferences and app notes replace earlier ones.]\n" + (extra or "(none)")
+                    )
 
-        return {
-            "ws": ws,
-            "deleting": deleting,
-            "sent_snapshot_key": sent_snapshot_key,
-            "sent_live_key": sent_live_key,
-            "sent_dialogue_key": sent_dialogue_key,
-            "sent_ltm_key": sent_ltm_key,
-            "urgent_keys": urgent_keys,
-            "hydrated_recover": hydrated_recover,
-            "steering": steering,
-            "preserve_paused_goal": preserve_paused_goal,
-        }
+            if hasattr(context, "recent_dialogue_block"):
+                dialogue_block = context.recent_dialogue_block()
+                dkey = hashlib.sha256(dialogue_block.encode()).hexdigest() if dialogue_block else ""
+                last_dkey = next(
+                    (t.dialogue_key for t in reversed(self._ws_turn_items) if t.dialogue_key is not None), ""
+                )
+                if dkey and dkey != last_dkey:
+                    sent_dialogue_key = dkey
+                    preamble_parts.append(dialogue_block)
+
+            if hasattr(context, "long_term_memory_block"):
+                ltm_block = context.long_term_memory_block()
+                lkey = hashlib.sha256(ltm_block.encode()).hexdigest() if ltm_block else ""
+                last_lkey = next((t.ltm_key for t in reversed(self._ws_turn_items) if t.ltm_key is not None), "")
+                if lkey and lkey != last_lkey:
+                    sent_ltm_key = lkey
+                    preamble_parts.append(ltm_block)
+
+            if (
+                reopened
+                and (steering or preserve_paused_goal)
+                and not self._active_voice_goal
+                and self._pinned_voice_transcript
+            ):
+                safe_pinned = _sanitize_pinned_voice_transcript(self._pinned_voice_transcript)
+                if safe_pinned:
+                    preamble_parts.append(
+                        f"[Earlier voice goal before interruption/pause (in-memory context): {safe_pinned}]"
+                    )
+                else:
+                    self._pinned_voice_transcript = ""
+
+            if extra_text.strip():
+                preamble_parts.append(extra_text.strip())
+
+            if preamble_parts:
+                await self.push_native_vad_text("\n".join(preamble_parts))
+
+            return {
+                "ws": ws,
+                "deleting": deleting,
+                "sent_snapshot_key": sent_snapshot_key,
+                "sent_live_key": sent_live_key,
+                "sent_dialogue_key": sent_dialogue_key,
+                "sent_ltm_key": sent_ltm_key,
+                "urgent_keys": urgent_keys,
+                "hydrated_recover": hydrated_recover,
+                "steering": steering,
+                "preserve_paused_goal": preserve_paused_goal,
+            }
+        except asyncio.CancelledError:
+            if self._ws is ws:
+                await self._retire_socket(abort=True, preserve_goal=False)
+            raise
+        except Exception as exc:
+            refusal, _ = await self._retire_on_native_vad_error(ws, exc, stage="append")
+            if refusal is not None and refusal is not exc:
+                raise refusal from None
+            raise
 
     async def discard_native_output(self, ids: set[str]) -> None:
         """Keep the actual audio, but never condition a retry on a rejected prediction."""
@@ -1526,12 +1711,14 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         prep: dict[str, object],
         cancel_event: asyncio.Event | None = None,
         idle_abort_event: asyncio.Event | None = None,
+        preserve_goal_on_cancel: Callable[[], bool] | None = None,
         output_ids: set[str] | None = None,
         on_speech_started: Callable[[], None] | None = None,
         on_speech_stopped: Callable[[], None] | None = None,
         on_transcript_delta: Callable[[str], None] | None = None,
         on_transcript_completed: Callable[[str], None] | None = None,
         on_delta: Callable[[str], Awaitable[None] | None] | None = None,
+        wait_for_transcript_s: float = 0.0,
     ) -> TurnTelemetry:
         """Read one DashScope native-VAD turn while audio/images stream concurrently."""
         ws = prep["ws"]
@@ -1560,9 +1747,26 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         acc: list[str] = []
         cur_item_ids: list[str] = []
         seen_item_ids: set[str] = set()
+        prior_item_ids: set[str] = set(self._ws_seen_item_ids)
+        for prev_turn in self._ws_turn_items:
+            prior_item_ids.update(prev_turn.item_ids)
+            if prev_turn.audio_item_id:
+                prior_item_ids.add(prev_turn.audio_item_id)
         audio_item = ""
+        transcript_seen = False
         completed = False
         idle_aborted = False
+
+        def _is_stale_transcript_item(ev_obj: dict[str, object]) -> bool:
+            ev_iid = str(ev_obj.get("item_id") or "")
+            if not ev_iid:
+                return False
+            if audio_item and ev_iid != audio_item:
+                return True
+            if not audio_item and ev_iid in prior_item_ids:
+                return True
+            return False
+
         recoverable_drop = False
         remaining = self.timeout_s
         max_stream_budget = self.timeout_s * 3.0
@@ -1572,6 +1776,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             if not raw_id:
                 return
             iid = str(raw_id)
+            self._ws_seen_item_ids.add(iid)
             if output and output_ids is not None:
                 output_ids.add(iid)
             if iid == self._goal_item_id or iid in seen_item_ids:
@@ -1676,20 +1881,29 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                             audio_item = committed_id
                         _record_item(committed_id)
                 elif et == "conversation.item.input_audio_transcription.delta":
+                    if _is_stale_transcript_item(ev):
+                        continue
                     preview = f"{ev.get('text') or ''}{ev.get('stash') or ''}"
                     if preview and on_transcript_delta is not None:
                         on_transcript_delta(preview)
                 elif et == "conversation.item.input_audio_transcription.completed":
+                    if _is_stale_transcript_item(ev):
+                        continue
                     transcript = str(ev.get("transcript") or "")
+                    transcript_seen = True
                     if (
                         transcript.strip()
                         and not steering
                         and not prep.get("preserve_paused_goal")
                         and not self._active_voice_goal
                     ):
-                        self._pinned_voice_transcript = transcript.strip()[:240]
+                        self._pinned_voice_transcript = _sanitize_pinned_voice_transcript(transcript)
                     if on_transcript_completed is not None:
                         on_transcript_completed(transcript)
+                elif et == "conversation.item.input_audio_transcription.failed":
+                    if _is_stale_transcript_item(ev):
+                        continue
+                    transcript_seen = True
                 elif et == "conversation.item.created":
                     item = ev.get("item") or {}
                     iid = str(item.get("id") or "")
@@ -1738,6 +1952,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     in_det = usage.get("input_tokens_details") or {}
                     tel.audio_tokens = int(in_det.get("audio_tokens") or 0)
                     tel.image_tokens = int(in_det.get("video_tokens") or in_det.get("image_tokens") or 0)
+                    if self._ws is ws and tel.image_tokens > self._ws_observed_image_tokens:
+                        self._ws_observed_image_tokens = tel.image_tokens
                     tel.cached_tokens = int(in_det.get("cached_tokens") or 0)
                     break
                 elif et == "error":
@@ -1753,6 +1969,83 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     break
 
             completed = not (tel.cancelled or tel.error or idle_aborted)
+            retire_late_ws = False
+            if (
+                completed
+                and wait_for_transcript_s > 0
+                and not transcript_seen
+                and (cancel_event is None or not cancel_event.is_set())
+            ):
+                deadline = time.monotonic() + float(wait_for_transcript_s)
+                while not transcript_seen:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0 or (cancel_event is not None and cancel_event.is_set()):
+                        break
+                    recv_late = asyncio.create_task(ws.recv())
+                    waiters_late: set[asyncio.Task[object]] = {recv_late}
+                    cancel_late: asyncio.Task[object] | None = (
+                        asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+                    )
+                    if cancel_late is not None:
+                        waiters_late.add(cancel_late)
+                    try:
+                        done_late, pending_late = await asyncio.wait(
+                            waiters_late, timeout=rem, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for p_late in pending_late:
+                            p_late.cancel()
+                        if pending_late:
+                            await asyncio.gather(*pending_late, return_exceptions=True)
+                        if not done_late:
+                            break
+                        if cancel_late is not None and (
+                            cancel_late in done_late or (cancel_event is not None and cancel_event.is_set())
+                        ):
+                            if recv_late in done_late and not recv_late.cancelled():
+                                with suppress(Exception):
+                                    recv_late.exception()
+                            break
+                        raw_late = recv_late.result()
+                    except (TimeoutError, asyncio.TimeoutError):
+                        break
+                    except ConnectionClosed:
+                        retire_late_ws = True
+                        break
+                    except asyncio.CancelledError:
+                        for w_late in waiters_late:
+                            if not w_late.done():
+                                w_late.cancel()
+                        await asyncio.gather(*waiters_late, return_exceptions=True)
+                        raise
+                    if not isinstance(raw_late, (str, bytes, bytearray)):
+                        continue
+                    try:
+                        ev_late = json.loads(raw_late)
+                    except Exception:
+                        continue
+                    et_late = ev_late.get("type", "")
+                    if et_late == "conversation.item.input_audio_transcription.delta":
+                        if _is_stale_transcript_item(ev_late):
+                            continue
+                        preview = f"{ev_late.get('text') or ''}{ev_late.get('stash') or ''}"
+                        if preview and on_transcript_delta is not None:
+                            on_transcript_delta(preview)
+                    elif et_late == "conversation.item.input_audio_transcription.completed":
+                        if _is_stale_transcript_item(ev_late):
+                            continue
+                        transcript = str(ev_late.get("transcript") or "")
+                        transcript_seen = True
+                        if on_transcript_completed is not None:
+                            on_transcript_completed(transcript)
+                        break
+                    elif et_late == "conversation.item.input_audio_transcription.failed":
+                        if _is_stale_transcript_item(ev_late):
+                            continue
+                        transcript_seen = True
+                        break
+                    elif et_late in ("input_audio_buffer.speech_started", "error"):
+                        retire_late_ws = True
+                        break
             recoverable_drop = (
                 bool(tel.error) and not tel.cancelled and (cancel_event is None or not cancel_event.is_set())
             )
@@ -1782,6 +2075,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         )
                     )
                 self._prestreamed.clear()
+                if retire_late_ws and self._ws is ws:
+                    await self._retire_socket(abort=True, preserve_goal=True)
             elif idle_aborted:
                 tel.error = "native_vad_idle_filtered"
                 if self._ws is ws:
@@ -1798,8 +2093,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             raise
         finally:
             if not completed and not idle_aborted and self._ws is ws:
-                self._recovery_allowed = recoverable_drop
-                await self._retire_socket(abort=True, preserve_goal=recoverable_drop)
+                keep_prior_goal = bool(
+                    recoverable_drop or (preserve_goal_on_cancel is not None and preserve_goal_on_cancel())
+                )
+                self._recovery_allowed = keep_prior_goal
+                await self._retire_socket(abort=True, preserve_goal=keep_prior_goal)
 
         end = time.monotonic()
         tel.total_ms = (end - (t0 or end)) * 1000.0
@@ -1826,6 +2124,18 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             if audio_pcm is not None and not audio_pcm.startswith(self._prestreamed):
                 raise ValueError("invalid audio prefix")
             prestreamed_audio = bool(required_prefix_bytes)
+        if (
+            required_prefix_bytes is None
+            and not self._prestreamed
+            and getattr(context, "retire_previous_items", False)
+            and self.needs_clean_reset_for_independent_turn()
+        ):
+            next_text_goal = "" if audio_pcm else self._active_voice_goal
+            self._ws_clean_resets = int(getattr(self, "_ws_clean_resets", 0) or 0) + 1
+            await self.retire_socket(abort=False, preserve_goal=False)
+            if next_text_goal:
+                self._active_voice_goal = next_text_goal
+            context.retire_previous_items = False
         if self._ws is None:
             await self.open(context.system_prompt)
         elif not self._prestreamed and (
@@ -1897,6 +2207,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
     ) -> AsyncIterator[str]:
         if recalled_frame is None:
             recalled_frame = context.latest_recalled_frame()
+        initial_user_text = (user_text or "").strip()
 
         # VAD owns the complete utterance. A delayed append or a cancelled
         # utterance can leave a partial or unrelated buffer on the socket.
@@ -2101,7 +2412,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 pending_pin_create = True
 
             previous = self._ws_turn_items[-1] if self._ws_turn_items else None
-            compacted = context.compactions != (previous.compactions if previous else 0)
+            if previous is None and self._ws_base_compactions is None:
+                self._ws_base_compactions = context.compactions
+            compacted = context.compactions != (previous.compactions if previous else self._ws_base_compactions)
             snapshot = ""
             if pruning or reopened or compacted:
                 if reopened and hasattr(context, "build_recovery_packet"):
@@ -2155,7 +2468,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     snapshot = _sanitize_snapshot_for_roi(snapshot)
                 user_text = f"{snapshot}\n{user_text}" if user_text else snapshot
 
-        raw_ltm_query = (user_text or "").strip() if not has_audio else ""
+        raw_ltm_query = (
+            initial_user_text if (not has_audio and initial_user_text and not initial_user_text.startswith("[")) else ""
+        )
         if self.live_context:
             extra = self.live_context()
             key = hashlib.sha256(extra.encode()).hexdigest() if extra else ""
@@ -2493,6 +2808,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 in_det = usage.get("input_tokens_details") or {}
                 tel.audio_tokens = int(in_det.get("audio_tokens") or 0)
                 tel.image_tokens = int(in_det.get("video_tokens") or in_det.get("image_tokens") or 0)
+                if self._ws is ws and tel.image_tokens > self._ws_observed_image_tokens:
+                    self._ws_observed_image_tokens = tel.image_tokens
                 tel.cached_tokens = int(in_det.get("cached_tokens") or 0)
                 break
             elif et == "error":

@@ -132,6 +132,25 @@ pub fn raw_windows() -> Vec<RawWindow> {
     hwnds.into_iter().map(raw_window).collect()
 }
 
+/// Visible, non-minimized top-level windows, topmost first.
+/// Fast-paths away hidden/minimized HWNDs before invoking DWM IPC (`DwmGetWindowAttribute`).
+pub fn visible_raw_windows() -> Vec<RawWindow> {
+    let mut hwnds: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only pushes into `hwnds`, which outlives the call.
+    if unsafe { EnumWindows(Some(collect), LPARAM(&mut hwnds as *mut Vec<HWND> as isize)) }.is_err() {
+        return Vec::new();
+    }
+    hwnds
+        .into_iter()
+        .filter(|&h| {
+            // SAFETY: plain read-only HWND visibility/minimized checks before DWM IPC.
+            unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
+        })
+        .map(raw_window)
+        .filter(|w| w.visible && !w.iconic)
+        .collect()
+}
+
 pub fn class_name(h: HWND) -> String {
     let mut buf = [0u16; 256];
     // SAFETY: buf is a valid out buffer; a stale handle yields 0 characters.
@@ -223,6 +242,30 @@ fn raw_window(h: HWND) -> RawWindow {
 /// Visible top-level windows with their app instance, topmost first.
 pub fn windows() -> Vec<(isize, WindowInfo)> {
     winlist::window_infos(&raw_windows(), &start_time)
+}
+
+/// All top-level HWNDs owned by `pid` (including minimized/hidden sibling windows),
+/// used to snapshot pre-existing windows before a quit chord so restoring a minimized
+/// sibling window is never misclassified as a newly opened confirmation modal.
+pub(crate) fn all_owned_hwnds(pid: u32) -> std::collections::HashSet<isize> {
+    raw_windows()
+        .into_iter()
+        .filter(|w| winlist::owner(w).0 == pid)
+        .map(|w| w.hwnd)
+        .collect()
+}
+
+/// True when `h` is a visible, non-cloaked, non-iconic, non-toolwindow, non-empty
+/// top-level window eligible to be classified as a newly shown confirmation modal.
+pub(crate) fn is_visible_modal_candidate(h: HWND) -> bool {
+    let w = raw_window(h);
+    w.visible
+        && !w.cloaked
+        && !w.iconic
+        && !w.tool
+        && !winlist::is_ime_tool_overlay(&w)
+        && w.bounds[2] > w.bounds[0]
+        && w.bounds[3] > w.bounds[1]
 }
 
 /// Foreground window's owning app instance (Store apps resolved via CoreWindow).
@@ -378,5 +421,14 @@ mod tests {
         {
             assert_eq!(owner_of(hwnd(w.hwnd)), (w.pid, w.hwnd));
         }
+    }
+
+    #[test]
+    fn visible_raw_windows_skips_hidden_and_minimized_windows() {
+        let visible = visible_raw_windows();
+        assert!(
+            visible.iter().all(|w| w.visible && !w.iconic),
+            "visible_raw_windows must only return visible, non-iconic windows"
+        );
     }
 }

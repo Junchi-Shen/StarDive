@@ -359,6 +359,22 @@ final class AppState: ObservableObject {
     @Published var showBuddy: Bool { didSet { defaults.set(showBuddy, forKey: "showBuddy"); overlay.model.visible = showBuddy } }
     @Published var followCursor: Bool { didSet { defaults.set(followCursor, forKey: "followCursor"); overlay.model.followPointer = followCursor } }
     @Published var speed: Double { didSet { defaults.set(speed, forKey: "speed") } }
+    static let floatingUIScreenRecordingKey = "floatingUIScreenRecordingVisible"
+    /// Fires on `didSet` (after the backing value is updated) so floating panels that must
+    /// recreate their backing NSWindow on macOS 15+/26+ always read the new value cleanly.
+    let floatingUIScreenRecordingChanged = PassthroughSubject<Bool, Never>()
+    /// Whether external screen recording, screenshots, and screen sharing may capture
+    /// the floating Agent Island and top-right Corner Answer window. Defaults to `true`
+    /// in both Official and Open-Source builds. Independent of StarDive's own
+    /// ScreenCaptureKit vision capture, which excludes StarDive's own windows by default.
+    @Published var floatingUIScreenRecordingVisible: Bool {
+        didSet {
+            defaults.set(floatingUIScreenRecordingVisible, forKey: Self.floatingUIScreenRecordingKey)
+            if oldValue != floatingUIScreenRecordingVisible {
+                floatingUIScreenRecordingChanged.send(floatingUIScreenRecordingVisible)
+            }
+        }
+    }
     @Published var letModelSeeFreefall: Bool {
         didSet {
             if edition == .official {
@@ -755,6 +771,37 @@ final class AppState: ObservableObject {
         return candidates.contains(text)
     }
 
+    static func isCaptureIssueOverlayLabel(_ text: String, issue: String) -> Bool {
+        let notice = CompanionNotice.error(code: "capture_start", message: issue)
+        let candidates: Set<String> = [
+            CompanionNotice.fit(issue),
+            CompanionNotice.fit(notice.short),
+            CompanionNotice.fit(tr("屏幕采集已停止", "Screen capture stopped")),
+        ]
+        return candidates.contains(text)
+    }
+
+    private func clearRecoveredCaptureIssue(_ issue: String) {
+        arkCaptureIssue = nil
+        let trimmed = issue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let notice = CompanionNotice.error(code: "capture_start", message: trimmed)
+        if answerIsProblem,
+           answer?.hasPrefix(trimmed) == true || answer == notice.full {
+            answer = nil
+            answerIsProblem = false
+            if problemPane == .privacy { problemPane = nil }
+        }
+        if barDetail == issue || barDetail == trimmed || barDetail == notice.short {
+            barDetail = ""
+        }
+        let model = overlay.model
+        if model.state == .error, model.confirm == nil,
+           Self.isCaptureIssueOverlayLabel(model.labelText, issue: trimmed) {
+            model.set(state: live ? .listening : .idle)
+        }
+    }
+
     var problemDescription: String? {
         if showingAccessibilityHold {
             let access = ControlPermission.displayName()
@@ -919,7 +966,7 @@ final class AppState: ObservableObject {
             guard self.testRun === run, run.wantsFirstStream, self.localStarDive, self.testScope != nil else { return }
             run.wantsFirstStream = false
             if self.setLive(true, silentWhenNoMicrophone: false) == .failed {
-                run.archive.event("issue", detail: "未能开始监听，本机仍在录制")
+                run.archive.event("issue", detail: "未能开始聆听，本机仍在录制")
             }
         }
     }
@@ -958,7 +1005,7 @@ final class AppState: ObservableObject {
             guard disclosureAccepted, client.canRecordStarDive else {
                 endLive(notify: false)
                 replay = .unconfirmed
-                testIssue = tr("未能确认本机服务，已停止监听。本机录制继续。", "Could not verify the service. Listening stopped. Local recording continues.")
+                testIssue = tr("未能确认本机服务，已停止聆听。本机录制继续。", "Could not verify the service. Listening stopped. Local recording continues.")
                 return
             }
             replay = .requested
@@ -2013,6 +2060,7 @@ final class AppState: ObservableObject {
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
         followCursor = d.object(forKey: "followCursor") as? Bool ?? true
         speed = d.object(forKey: "speed") as? Double ?? 0.5
+        floatingUIScreenRecordingVisible = d.object(forKey: Self.floatingUIScreenRecordingKey) as? Bool ?? true
         letModelSeeFreefall = edition == .official ? false : d.bool(forKey: "seeFreefall")
         drawingOn = d.object(forKey: "drawingOn") as? Bool ?? true
         drawingsVisible = edition == .official ? false : (d.object(forKey: "drawingsVisible") as? Bool ?? false)
@@ -2348,7 +2396,7 @@ final class AppState: ObservableObject {
             let services = recipientNames
             let audio = voiceStaysLocal ? "语音留在本机，转写文字会随指令发送。"
                 : usesSeedRealtime ? "按住说话会发送录音。实时音视频单独授权。"
-                : usesDoubaoLive ? (usesRaixis ? "唤起小岛即开始倾听，停顿后按句发给星图锐识。" : "唤起小岛即开始倾听，停顿后按句发给火山方舟。")
+                : usesDoubaoLive ? (usesRaixis ? "唤起小岛即开始聆听，停顿后按句发给星图锐识。" : "唤起小岛即开始聆听，停顿后按句发给火山方舟。")
                 : "使用云端语音时也会发送录音。"
             return "StarDive 会把所选画面、控件文字和指令发给\(services)。\(audio)"
                 + (companion.memoryEnabled ? "已开启记忆，近期任务和偏好摘要也会随请求发送。" : "")
@@ -2821,6 +2869,9 @@ final class AppState: ObservableObject {
         configureShare(&cfg)
         cfg.confirmations = confirmRisky
         configureLiveCapabilities(&cfg)
+        cfg.allowsAppQuit =
+            (cfg.ownerToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            && !quietSessions && !firstLook && demo != .running
         cfg.confirmCountdown = confirmationWait
         cfg.pointerTolerance = pointerTolerance
         cfg.takeoverCooldownSeconds = 0.45
@@ -2977,17 +3028,22 @@ final class AppState: ObservableObject {
                    Self.isAccessibilityHoldOverlayLabel(model.labelText) {
                     model.set(state: self.live ? .listening : .idle)
                 }
+                if self.arkFrameReady, let issue = self.arkCaptureIssue, !self.screenCaptureRefused {
+                    self.clearRecoveredCaptureIssue(issue)
+                }
             }
             guard self.usesSeedModel, !self.arkFrameReady else { return }
             self.arkFrameReady = true
             if self.barDetail == "画面就绪后，请再次开启麦克风。" || self.barDetail == "画面尚未就绪，请稍后再按住说话。" {
-                if self.answerIsProblem && self.answer == self.barDetail { self.answer = nil }
+                if self.answerIsProblem && self.answer == self.barDetail {
+                    self.answer = nil
+                    self.answerIsProblem = false
+                }
                 self.barDetail = ""
             }
-            if self.answerIsProblem, let issue = self.arkCaptureIssue, self.answer?.hasPrefix(issue) == true {
-                self.answer = nil
+            if let issue = self.arkCaptureIssue, !self.screenCaptureRefused {
+                self.clearRecoveredCaptureIssue(issue)
             }
-            self.arkCaptureIssue = nil
             guard self.disclosureAccepted else { return }
             self.resumeLiveStart()
             let requests = self.pendingText
@@ -3096,7 +3152,7 @@ final class AppState: ObservableObject {
                 self.liveDetail = tr("千问实时语音", "Qwen Live")
             } else if matched && self.usesSeedRealtime {
                 self.liveDetail = self.hostedVoice
-                    ? tr("本地监听中，说话时自动连接锐识", "Listening locally. Speech connects to Raixis.")
+                    ? tr("本地聆听中，说话时自动连接锐识", "Listening locally. Speech connects to Raixis.")
                     : tr("豆包实时音视频传输中", "Streaming screen and audio to Doubao Voice")
             } else if l.on && LiveProviders.isDoubao(l.provider) {
                 self.liveDetail = self.usesRaixis
@@ -3181,6 +3237,14 @@ final class AppState: ObservableObject {
         s.events.uiSurfaceClose = { [weak self, weak s] close in
             guard let self, let s, self.session === s else { return }
             self.surfaceStore.close(close)
+        }
+        s.events.appQuit = { [weak self, weak s] _ in
+            guard let self, let s, self.session === s else { return }
+            guard !self.quietSessions, !self.firstLook, self.demo != .running else { return }
+            self.answer = nil
+            self.questionOptions = []
+            self.answerIsProblem = false
+            self.quitApp()
         }
         // Live text is cumulative. Keep it visible in the answer card even when
         // playback is disabled or the mic was paused while a task finishes,
@@ -3386,7 +3450,7 @@ final class AppState: ObservableObject {
             refreshRaixisAccount(showError: false)
         }
         if usesSeedModel && e.code == "capture_start" {
-            arkCaptureIssue = e.message
+            arkCaptureIssue = decision.notice.full
         }
         if decision.shouldBuffer {
             pendingTaskError = decision
@@ -3513,6 +3577,7 @@ final class AppState: ObservableObject {
         cfg.speech = nil  // silent: no spoken `say`, no Keychain read for a cloud voice
         cfg.speechKey = { nil }
         cfg.onDeviceSpeech = nil
+        cfg.allowsAppQuit = false
         return cfg
     }
 

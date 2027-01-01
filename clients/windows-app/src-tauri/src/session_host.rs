@@ -57,6 +57,26 @@ use crate::{desktop_enum, island, journal, storage};
 const RAIXIS_SEED: &str = "raixis:doubao-seed-2-2-turbo";
 const RAIXIS_QWEN_LIVE: &str = "raixis-realtime:qwen3.8-omni-flash-realtime";
 const RAIXIS_REALTIME_LIVE: &str = "raixis-realtime:1.3.0.0";
+
+/// True when `live_provider` routes to StarDive Qwen fast-brain (aligned 1:1
+/// with macOS `LiveProviders.isStarDive`).
+pub(crate) fn is_stardive_live_provider(spec: Option<&str>) -> bool {
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    raw == "qwen-direct" || raw == RAIXIS_QWEN_LIVE || raw.starts_with("qwen-direct:")
+}
+
+/// True when the active session should emit `32x32`-aligned StarDive cruise
+/// frames (`CAP-VISION-01`) so Brain hits `passthrough_jpeg` zero-reencode.
+///
+/// Gated to `Mode::Drive` because Windows `Mode::Background` does not advertise
+/// `seed.direct` (`direct_ws_drive_client` requires Drive), so Brain's
+/// `LiveStep.valid` / `stale()` enforces identical cruise & inspect dimensions
+/// in Background mode.
+pub(crate) fn should_align_cruise(mode: Mode, live_provider: Option<&str>) -> bool {
+    mode == Mode::Drive && is_stardive_live_provider(live_provider)
+}
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVE_START_TIMEOUT: Duration = Duration::from_secs(15);
 const LIVE_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -513,9 +533,9 @@ struct Run {
 
 fn format_cancel_notice(reason: &str) -> String {
     match reason {
-        "display_off" => "已停止：显示器已关闭，已自动暂停监听。".into(),
+        "display_off" => "已停止：显示器已关闭，已自动暂停聆听。".into(),
         "lock" | "screen_lock" | "session_disconnect" | "system_suspend" => {
-            "已停止：系统锁屏或休眠，已自动停止监听。".into()
+            "已停止：系统锁屏或休眠，已自动停止聆听。".into()
         }
         other => other.to_string(),
     }
@@ -750,10 +770,10 @@ struct SessionKey {
     scope_tag: String,
     confirm_risky: bool,
     pointer_tolerance: String,
-    pointer_visual: bool,
     drawing_on: bool,
     draw_visible: bool,
     seed_direct: bool,
+    allows_app_quit: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -764,10 +784,10 @@ fn build_session_key(
     scope_tag: &str,
     confirm_risky: bool,
     pointer_tolerance: &str,
-    pointer_visual: bool,
     drawing_on: bool,
     draw_visible: bool,
     seed_direct: bool,
+    allows_app_quit: bool,
 ) -> SessionKey {
     SessionKey {
         brain_pid,
@@ -776,16 +796,42 @@ fn build_session_key(
         scope_tag: scope_tag.to_owned(),
         confirm_risky,
         pointer_tolerance: pointer_tolerance.to_owned(),
-        pointer_visual,
         drawing_on,
         draw_visible,
         seed_direct,
+        allows_app_quit,
     }
+}
+
+/// Interactive owner desktop opt-in for `app.quit` (`R-QUIT-01` / `CAP-QUIT-01`),
+/// symmetric with macOS `AppState`: requires a non-blank `owner_token` and never
+/// opts in for demo, first-look, quiet, self-test, or shutting-down sessions.
+fn allows_app_quit_for_request(req: &Value, owner_token: Option<&str>) -> bool {
+    owner_token.is_some_and(|t| !t.trim().is_empty())
+        && req["demo"].as_bool() != Some(true)
+        && req["firstLook"].as_bool() != Some(true)
+        && req["quiet"].as_bool() != Some(true)
+        && req["selfTest"].as_bool() != Some(true)
+        && !crate::is_shutting_down()
+}
+
+fn is_app_quit_result(res: &Result<Value, String>) -> bool {
+    res.as_ref().is_ok_and(|v| v["app_quit"] == true)
 }
 
 /// macOS `configureLiveCapabilities`: `seedDirect = !usesRaixis || hostedStarDive`.
 fn seed_direct_for(provider: &str, qwen_realtime: bool) -> bool {
     provider != "raixis" || qwen_realtime
+}
+
+/// Windows retires its animated action-execution pointer VFX overlay (Direct2D glass cursor,
+/// icy wake ribbon, and click-arrival ripple). macOS does not render animated action-execution
+/// cursor/wake/ripple VFX (its `showBuddy` toggle only controls static `LandingPointer` target
+/// previews on non-direct safety checks and `point` annotations), whereas Windows has no
+/// `LandingPointer` preview and already gates screen annotations separately via `#drawingOn`.
+/// Legacy `"pointer": true` / `"pointer_visual": true` payloads from upgraded profiles are ignored.
+fn pointer_visual_for_request(_req: &Value) -> bool {
+    false
 }
 
 fn prepare_reused_client<T: freefall_client_core::transport::Transport>(
@@ -1428,6 +1474,7 @@ struct PersistentSession {
     key: SessionKey,
     client: Client<PrioritizedWsTransport>,
     sender: PrioritizedSender,
+    cruise_aligned: Arc<AtomicBool>,
     provider: String,
     provider_spec: String,
     scope_description: String,
@@ -1440,6 +1487,10 @@ pub(crate) fn compute_live_idle(saw_state: bool, task_active: bool, busy_label: 
 
 pub(crate) fn compute_task_executing(has_active: bool, live_idle: bool) -> bool {
     has_active && !live_idle
+}
+
+pub(crate) fn should_capture_live_frame(user_muted: bool, task_active: bool, busy_now: bool) -> bool {
+    !user_muted || task_active || busy_now
 }
 
 pub(crate) fn arm_live_turn_handoff(now: Instant) -> Option<Instant> {
@@ -1456,7 +1507,8 @@ pub(crate) fn event_clears_live_turn_handoff(event: &BrainEvent) -> bool {
         | BrainEvent::TaskUpdated(_)
         | BrainEvent::Error(_)
         | BrainEvent::LiveState(_)
-        | BrainEvent::Say(_) => true,
+        | BrainEvent::Say(_)
+        | BrainEvent::AppQuit(_) => true,
         BrainEvent::LiveTranscript(tr) => tr.role == Speaker::Agent && tr.is_final == Some(true),
         _ => false,
     }
@@ -1723,6 +1775,9 @@ impl SessionHost {
         };
         self.send_cmd(cmd)?;
         let result = rx.recv().unwrap_or_else(|_| Err("本机桌面会话已中断。".into()));
+        if is_app_quit_result(&result) {
+            return result;
+        }
         reservation.run.check()?;
         result
     }
@@ -2053,6 +2108,10 @@ impl IdleTurnTracker {
                     !self.task_active
                 }
             }
+            BrainEvent::AppQuit(_) => {
+                self.note_activity(now);
+                true
+            }
             BrainEvent::Say(_)
             | BrainEvent::UiSurface(_)
             | BrainEvent::UiSurfaceClose(_)
@@ -2150,6 +2209,9 @@ fn execute_idle_ui_turn(
         return Err("当前没有活动会话。".into());
     };
     session.client.reset_stopped_for_new_run();
+    // Idle UI turns route to the non-StarDive planner when `live` is inactive;
+    // never inherit a stale `cruise_aligned = true` from a finished Qwen run.
+    session.cruise_aligned.store(false, Ordering::Release);
     run.bind(session)?;
     if let Err(err) = session.client.capture_once() {
         *slot = None;
@@ -2177,6 +2239,7 @@ fn execute_idle_ui_turn(
     let mut pending_confirm: Option<Card> = None;
     let mut pending_idle_error: Option<BrainErrorDecision> = None;
     let mut drop_session = false;
+    let mut app_quit_requested = false;
     let scope_desc = session.scope_description.clone();
     let provider_name = session.provider.clone();
 
@@ -2360,6 +2423,13 @@ fn execute_idle_ui_turn(
                     let _ = app.emit_to("island", "ui_surface_close", close);
                     let _ = app.emit_to("pinned", "ui_surface_close", close);
                 }
+                BrainEvent::AppQuit(_) => {
+                    pending_confirm = None;
+                    app.state::<NativeAudioService>().interrupt();
+                    drop_session = true;
+                    app_quit_requested = true;
+                    break Ok(());
+                }
                 BrainEvent::Say(s) => {
                     let is_q = s.kind.as_deref() == Some("question");
                     let raw_opts = if is_q {
@@ -2462,6 +2532,10 @@ fn execute_idle_ui_turn(
         }
     };
 
+    if app_quit_requested {
+        *slot = None;
+        return Ok(json!({"ok": true, "app_quit": true}));
+    }
     if let Some(ref mut s) = *slot {
         fail_closed_confirm(app, &mut s.client, &mut pending_confirm, None);
         let _ = s.client.release_input();
@@ -2590,8 +2664,19 @@ fn run_session_worker(
                                 &mut pending_cmd,
                             )
                         });
+                        if is_app_quit_result(&res) {
+                            session.take();
+                            overlay.clear();
+                            voice_enabled.store(false, Ordering::Release);
+                            voice_player.flush();
+                            drop(reservation);
+                            crate::begin_silent_quit(&app);
+                            shutdown_flag.store(true, Ordering::Release);
+                            break;
+                        }
                         let res = reservation.run.finish(&mut session, res);
                         if let Some(ref mut s) = session {
+                            s.cruise_aligned.store(false, Ordering::Release);
                             s.client.stop_capture();
                         }
                         overlay.clear();
@@ -2659,8 +2744,19 @@ fn run_session_worker(
                                 &mut pending_cmd,
                             )
                         });
+                        if is_app_quit_result(&res) {
+                            session.take();
+                            overlay.clear();
+                            voice_enabled.store(false, Ordering::Release);
+                            voice_player.flush();
+                            drop(reservation);
+                            crate::begin_silent_quit(&app);
+                            shutdown_flag.store(true, Ordering::Release);
+                            break;
+                        }
                         let res = reservation.run.finish(&mut session, res);
                         if let Some(ref mut s) = session {
+                            s.cruise_aligned.store(false, Ordering::Release);
                             s.client.stop_capture();
                         }
                         overlay.clear();
@@ -2754,8 +2850,19 @@ fn run_session_worker(
                         &mut trace,
                     )
                 });
+                if is_app_quit_result(&res) {
+                    session.take();
+                    overlay.clear();
+                    voice_enabled.store(false, Ordering::Release);
+                    voice_player.flush();
+                    crate::begin_silent_quit(&app);
+                    let _ = reply.send(res);
+                    shutdown_flag.store(true, Ordering::Release);
+                    break;
+                }
                 let res = run.finish(&mut session, res);
                 if let Some(ref mut s) = session {
+                    s.cruise_aligned.store(false, Ordering::Release);
                     s.client.stop_capture();
                 }
                 overlay.clear();
@@ -2822,8 +2929,23 @@ fn run_session_worker(
                         &raixis_profile,
                     )
                 });
+                if is_app_quit_result(&res) {
+                    session.take();
+                    overlay.clear();
+                    if let Ok(mut g) = live_audio.lock() {
+                        *g = None;
+                    }
+                    app.state::<NativeAudioService>().interrupt();
+                    voice_enabled.store(false, Ordering::Release);
+                    voice_player.flush();
+                    crate::begin_silent_quit(&app);
+                    let _ = reply.send(res);
+                    shutdown_flag.store(true, Ordering::Release);
+                    break;
+                }
                 let res = run.finish(&mut session, res);
                 if let Some(ref mut s) = session {
+                    s.cruise_aligned.store(false, Ordering::Release);
                     s.client.stop_capture();
                 }
                 overlay.clear();
@@ -3561,7 +3683,7 @@ fn ensure_connected_session_coded<'a>(
     let mode = Mode::parse(mode_str).ok_or_else(|| ("task", "请检查操作模式。".to_string()))?;
     let confirm_risky = confirmation::enabled(req);
     let tolerance_str = req["tolerance"].as_str().unwrap_or("standard").to_string();
-    let pointer_visual = req["pointer"].as_bool().unwrap_or(true);
+    let pointer_visual = pointer_visual_for_request(req);
 
     let scope = resolve_scope(req).map_err(|e| ("needs_target", e))?;
     run.check().map_err(|e| ("stopped", e))?;
@@ -3621,6 +3743,7 @@ fn ensure_connected_session_coded<'a>(
         && app
             .try_state::<crate::OverlayVisibility>()
             .is_some_and(|v| v.0.load(Ordering::Acquire));
+    let allows_app_quit = allows_app_quit_for_request(req, Some(endpoint.owner_token.as_str()));
     let desired_key = build_session_key(
         endpoint.pid,
         &endpoint.ws_url,
@@ -3628,10 +3751,10 @@ fn ensure_connected_session_coded<'a>(
         &scope.scope_tag,
         confirm_risky,
         &tolerance_str,
-        pointer_visual,
         drawing_on,
         draw_visible,
         seed_direct,
+        allows_app_quit,
     );
 
     let mut reusable = slot
@@ -3654,10 +3777,12 @@ fn ensure_connected_session_coded<'a>(
     if !reusable {
         *slot = None;
 
-        let mut backends = freefall_windows::win::backends_with_overlay(
+        let cruise_aligned = Arc::new(AtomicBool::new(false));
+        let mut backends = freefall_windows::win::backends_with_overlay_and_cruise(
             mode == Mode::Background,
             drawing_on.then(|| overlay.clone()),
             display_key,
+            Arc::clone(&cruise_aligned),
         )
         .map_err(|e| ("disconnected", e))?;
 
@@ -3690,6 +3815,7 @@ fn ensure_connected_session_coded<'a>(
         cfg.draw_visible = draw_visible;
         cfg.takeover_cooldown_secs = 0.45;
         cfg.owner_token = Some(endpoint.owner_token.clone());
+        cfg.allows_app_quit = allows_app_quit;
 
         let mut client = Client::new(cfg, transport, backends);
         client.final_gate().bind_run(run.input.token.clone());
@@ -3717,6 +3843,7 @@ fn ensure_connected_session_coded<'a>(
             key: desired_key,
             client,
             sender,
+            cruise_aligned,
             provider: service.provider.clone(),
             provider_spec: service.spec.clone(),
             scope_description: scope.description.clone(),
@@ -3780,6 +3907,13 @@ fn ensure_connected_session_coded<'a>(
 // Only a completed task can be saved as a successful interaction.
 fn task_completed(state: Option<&str>, needs_input: bool) -> bool {
     state == Some("done") && !needs_input
+}
+
+/// Settles `execute_task` cleanly on `Label("Listening")` after `Label("Working")`
+/// when Brain answered without creating a tracked task (e.g. `live_text` turns or
+/// typed self-quit question/cancel/unavailable replies bracketed with `Working`/`Listening`).
+fn should_settle_on_listening(live_text: bool, has_answers: bool, task_state: Option<&str>) -> bool {
+    (live_text || has_answers) && task_state.is_none()
 }
 
 const ALLOWED_TASK_TOKEN_LIMITS: [u64; 4] = [0, 1_000_000, 2_000_000, 5_000_000];
@@ -3913,6 +4047,16 @@ fn execute_task(
     let mut on_frame = crate::funnel::once_captured(|| {
         report(crate::funnel::Stage::Permissions);
     });
+    let live_provider = if service.provider == "raixis" && profile.as_ref().is_some_and(|p| p.qwen_realtime) {
+        Some(RAIXIS_QWEN_LIVE)
+    } else {
+        None
+    };
+    let live_text = live_provider.is_some();
+    session
+        .cruise_aligned
+        .store(should_align_cruise(session.key.mode, live_provider), Ordering::Release);
+
     let first_sent = match session.client.capture_once() {
         Ok(sent) => sent,
         Err(err) => {
@@ -3926,13 +4070,6 @@ fn execute_task(
     if session.client.stopped() {
         return Ok(json!({"stopped": true, "reason": "escape", "text": "", "needs_input": false}));
     }
-
-    let live_provider = if service.provider == "raixis" && profile.as_ref().is_some_and(|p| p.qwen_realtime) {
-        Some(RAIXIS_QWEN_LIVE)
-    } else {
-        None
-    };
-    let live_text = live_provider.is_some();
 
     run.check()?;
     if let Err(err) = session.client.send_text_with_live_provider(&text, live_provider) {
@@ -3965,6 +4102,7 @@ fn execute_task(
     let mut pending_confirm: Option<Card> = None;
 
     let mut escaped_stop = false;
+    let mut app_quit_requested = false;
     let outcome: Result<(), String> = loop {
         run.check()?;
         if shutdown_flag.load(Ordering::Acquire) {
@@ -4144,6 +4282,15 @@ fn execute_task(
                     let _ = app.emit_to("island", "ui_surface_close", close);
                     let _ = app.emit_to("pinned", "ui_surface_close", close);
                 }
+                BrainEvent::AppQuit(_) => {
+                    pending_confirm = None;
+                    voice_enabled.store(false, Ordering::Release);
+                    voice_player.flush();
+                    app.state::<NativeAudioService>().interrupt();
+                    drop_session = true;
+                    app_quit_requested = true;
+                    break Ok(());
+                }
                 BrainEvent::Say(s) => {
                     let is_q = s.kind.as_deref() == Some("question");
                     let raw_opts = if is_q {
@@ -4289,7 +4436,7 @@ fn execute_task(
                         }
                     } else if l.label == "Listening" {
                         if std::mem::take(&mut busy_seen) {
-                            if live_text && task_state.is_none() {
+                            if should_settle_on_listening(live_text, !answers.is_empty(), task_state.as_deref()) {
                                 break Ok(());
                             }
                             match task_state.as_deref() {
@@ -4370,6 +4517,15 @@ fn execute_task(
         }
     };
 
+    if app_quit_requested {
+        *slot = None;
+        return Ok(json!({
+            "text": "",
+            "needs_input": false,
+            "completed": false,
+            "app_quit": true,
+        }));
+    }
     if let Some(ref mut s) = *slot {
         sync_trace_command_results(&s.client, &mut recorded_results_total, trace);
         fail_closed_confirm(app, &mut s.client, &mut pending_confirm, Some(trace));
@@ -4559,6 +4715,10 @@ fn execute_live(
     });
     let (first_sent, bridge, audio_err_rx, first_captured_at) = {
         let session = slot.as_mut().expect("live session connected");
+        session.cruise_aligned.store(
+            should_align_cruise(session.key.mode, Some(live_provider)),
+            Ordering::Release,
+        );
         let sent = match session.client.capture_once() {
             Ok(sent) => sent,
             Err(err) => {
@@ -4634,6 +4794,7 @@ fn execute_live(
     let mut last_answers: Vec<String> = Vec::new();
     let mut end_error: Option<String> = None;
     let mut ended_muted = false;
+    let mut app_quit_requested = false;
     let live_max = freefall_client_core::runner::live_max_duration();
     let mut hit_limit = false;
     let mut pending_confirm: Option<Card> = None;
@@ -4650,6 +4811,7 @@ fn execute_live(
     let mut pending_turn_error: Option<BrainErrorDecision> = None;
     let mut last_live_emitted_error: Option<BrainErrorDecision> = None;
     let mut recorded_results_total = slot.as_ref().map_or(0, |s| s.client.results_total());
+    let mut last_muted_state_sync = Instant::now();
 
     loop {
         let now_idle = Instant::now();
@@ -4787,6 +4949,17 @@ fn execute_live(
                         spoken_answer = None;
                         decision = None;
                         fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
+                        if user_muted && !task_active {
+                            let cap_at = Instant::now();
+                            match session.client.capture_once() {
+                                Ok(true) => {
+                                    on_frame(true);
+                                    pacer.note_sent(cap_at, session.client.last_frame_captured_at());
+                                }
+                                Ok(false) => pacer.note_attempt(cap_at),
+                                Err(_) => {}
+                            }
+                        }
                         if let Err(err) = session.client.send_text_with_live_provider(&text, Some(live_provider)) {
                             let _ = session.client.release_input();
                             *slot = None;
@@ -5033,6 +5206,18 @@ fn execute_live(
                         BrainEvent::UiSurfaceClose(close) => {
                             let _ = app.emit_to("island", "ui_surface_close", close);
                             let _ = app.emit_to("pinned", "ui_surface_close", close);
+                        }
+                        BrainEvent::AppQuit(_) => {
+                            bridge.active.store(false, Ordering::Release);
+                            bridge.clear_decision_audio();
+                            bridge.clear_pending_audio();
+                            voice_enabled.store(false, Ordering::Release);
+                            voice_player.flush();
+                            app.state::<NativeAudioService>().interrupt();
+                            pending_confirm = None;
+                            need_stop_drain = false;
+                            app_quit_requested = true;
+                            break;
                         }
                         BrainEvent::LiveState(st) => {
                             saw_live_state = true;
@@ -5517,7 +5702,7 @@ fn execute_live(
                 let is_idle = compute_live_idle(saw_live_state, task_active, busy_now, pending_confirm.is_some());
                 live_idle.store(is_idle, Ordering::Release);
 
-                if !user_muted || task_active {
+                if should_capture_live_frame(user_muted, task_active, busy_now) {
                     match step_frame_pacer(
                         &mut session.client,
                         &mut pacer,
@@ -5546,6 +5731,11 @@ fn execute_live(
                             }
                         }
                     }
+                } else if now_idle.saturating_duration_since(last_muted_state_sync)
+                    >= freefall_client_core::runner::STATE_SYNC_INTERVAL
+                {
+                    last_muted_state_sync = now_idle;
+                    let _ = session.client.sync_state();
                 }
             }
         }
@@ -5717,6 +5907,10 @@ fn execute_live(
                     bridge.clear_pending_audio();
                     while audio_err_rx.try_recv().is_ok() {}
 
+                    re_session.cruise_aligned.store(
+                        should_align_cruise(re_session.key.mode, Some(live_provider)),
+                        Ordering::Release,
+                    );
                     let now_re = Instant::now();
                     pacer = FramePacer::default();
                     last_sample = now_re;
@@ -5744,6 +5938,14 @@ fn execute_live(
 
                 match attempt_res {
                     Ok(first_ev) => {
+                        if matches!(first_ev, Some(BrainEvent::AppQuit(_))) {
+                            pending_confirm = None;
+                            voice_enabled.store(false, Ordering::Release);
+                            voice_player.flush();
+                            app.state::<NativeAudioService>().interrupt();
+                            app_quit_requested = true;
+                            break true;
+                        }
                         if should_reset_live_reconnect_attempts(user_muted, first_ev.as_ref()) {
                             reconnect_attempts = 0;
                             if user_muted {
@@ -5772,6 +5974,9 @@ fn execute_live(
                 }
             };
 
+            if app_quit_requested {
+                break;
+            }
             if !reconnected {
                 let msg = format!("{err_prefix}：{last_reconnect_err}");
                 if last_live_emitted_error.is_none() {
@@ -5783,6 +5988,13 @@ fn execute_live(
     }
 
     bridge.active.store(false, Ordering::Release);
+    if app_quit_requested {
+        *slot = None;
+        return Ok(json!({
+            "text": "",
+            "app_quit": true,
+        }));
+    }
     if let Some(ref mut s) = *slot {
         sync_trace_command_results(&s.client, &mut recorded_results_total, &mut turn_trace);
         fail_closed_confirm(app, &mut s.client, &mut pending_confirm, Some(&mut turn_trace));
@@ -8355,7 +8567,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert!(is_auth_or_billing_error("HTTP 402"));
         assert!(is_auth_or_billing_error("ws close 4401"));
         assert!(is_auth_or_billing_error("gateway closed with code 4402"));
-        assert!(is_auth_or_billing_error("锐识积分不足，请充值后恢复监听。"));
+        assert!(is_auth_or_billing_error("锐识积分不足，请充值后恢复聆听。"));
         assert!(is_auth_or_billing_error("锐识登录已过期，请重新登录。"));
         assert!(!is_auth_or_billing_error("网络超时，请重试。"));
         assert!(!is_auth_or_billing_error("请查看 401室 与 402室 的积分明细"));
@@ -8403,7 +8615,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             format_brain_error(Some("insufficient_credits"), "quota depleted", "raixis"),
             "quota depleted"
         );
-        let cjk_credit = "锐识积分不足，请充值后恢复监听。";
+        let cjk_credit = "锐识积分不足，请充值后恢复聆听。";
         assert_eq!(
             format_brain_error(Some("insufficient_credits"), cjk_credit, "raixis"),
             cjk_credit
@@ -8885,6 +9097,163 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
     }
 
     #[test]
+    fn pointer_visual_is_retired_even_for_legacy_true_requests() {
+        use freefall_client_core::backend::Overlay;
+        use freefall_client_core::fakes;
+        use freefall_client_core::protocol::InkDraw;
+        use freefall_client_core::transport::{Incoming, Transport, mem_pair};
+
+        assert!(!pointer_visual_for_request(&json!({})));
+        assert!(!pointer_visual_for_request(&json!({"pointer": false})));
+        assert!(!pointer_visual_for_request(&json!({"pointer": true})));
+        assert!(!pointer_visual_for_request(&json!({"pointer_visual": true})));
+        assert!(!pointer_visual_for_request(&json!({
+            "mode": "drive",
+            "scope": "screen",
+            "target": "pointer",
+            "pointer": true,
+            "pointer_visual": true,
+        })));
+
+        // End-to-end Client + counting Overlay proof: even with legacy `"pointer": true` /
+        // `"pointer_visual": true` payloads, executing a `click` command never triggers pointer
+        // VFX (`begin_pointer == 0`, `finish_pointer == 0`) while `ink.draw` annotations still
+        // render (`draw == 1`).
+        struct CountingOverlay {
+            begin_pointer: Arc<AtomicU32>,
+            finish_pointer: Arc<AtomicU32>,
+            draw: Arc<AtomicU32>,
+        }
+        impl Overlay for CountingOverlay {
+            fn supports_draw(&self) -> bool {
+                true
+            }
+            fn supports_norm1000(&self) -> bool {
+                true
+            }
+            fn draw(&mut self, _ink: &InkDraw, _region: [f64; 4], _frame: Option<[u32; 2]>) {
+                self.draw.fetch_add(1, Ordering::Relaxed);
+            }
+            fn begin_pointer(
+                &mut self,
+                _serial: u64,
+                _region: [f64; 4],
+                _frame: [u32; 2],
+                _x: f64,
+                _y: f64,
+                _verb: &str,
+                _live: bool,
+            ) {
+                self.begin_pointer.fetch_add(1, Ordering::Relaxed);
+            }
+            fn finish_pointer(&mut self, _serial: u64, _ok: bool, _verb: &str) {
+                self.finish_pointer.fetch_add(1, Ordering::Relaxed);
+            }
+            fn clear(&mut self) {}
+        }
+
+        let begin_pointer = Arc::new(AtomicU32::new(0));
+        let finish_pointer = Arc::new(AtomicU32::new(0));
+        let draw = Arc::new(AtomicU32::new(0));
+
+        let (mut backends, handles) = fakes::backends();
+        backends.overlay = Some(Box::new(CountingOverlay {
+            begin_pointer: Arc::clone(&begin_pointer),
+            finish_pointer: Arc::clone(&finish_pointer),
+            draw: Arc::clone(&draw),
+        }));
+        let (client_end, mut peer) = mem_pair();
+        let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
+        cfg.mode = Mode::Drive;
+        cfg.pointer_visual = pointer_visual_for_request(&json!({
+            "pointer": true,
+            "pointer_visual": true,
+        }));
+        assert!(!cfg.pointer_visual);
+
+        let mut client = Client::new(cfg, client_end, backends);
+        let handshake = thread::spawn(move || {
+            let Some(Incoming::Text(create_raw)) = peer.recv(Duration::from_secs(1)).unwrap() else {
+                panic!("expected session.create");
+            };
+            let create: Value = serde_json::from_str(&create_raw).unwrap();
+            assert_eq!(create["type"], "session.create");
+            peer.send_text(
+                json!({
+                    "type": "session.created",
+                    "id": "evt_b",
+                    "session": "s_1",
+                    "ts": 1.0,
+                    "data": {"session": "s_1", "brain": "freefall/0.2"},
+                })
+                .to_string(),
+            )
+            .unwrap();
+            peer
+        });
+        client.start(Duration::from_secs(1)).unwrap();
+        let mut peer = handshake.join().unwrap();
+
+        assert!(client.capture_once().unwrap());
+        let Some(Incoming::Binary(_)) = peer.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected binary frame");
+        };
+        let Some(Incoming::Text(meta_raw)) = peer.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected media.frame.meta");
+        };
+        let meta: Value = serde_json::from_str(&meta_raw).unwrap();
+        assert_eq!(meta["type"], "media.frame.meta");
+
+        peer.send_text(
+            json!({
+                "type": "computer.commands",
+                "id": "evt_cmd",
+                "session": "s_1",
+                "ts": 2.0,
+                "data": {
+                    "cmds": [{
+                        "cmd_id": "click_1",
+                        "line": "click 100 100",
+                        "frame_seq": 1,
+                        "mode": "drive",
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        client.pump(Duration::from_millis(200)).unwrap();
+        let Some(Incoming::Text(res_raw)) = peer.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected computer.command.results");
+        };
+        let res: Value = serde_json::from_str(&res_raw).unwrap();
+        assert_eq!(res["type"], "computer.command.results");
+        assert_eq!(res["data"]["results"][0]["ok"], json!(true));
+        assert!(!handles.posted.borrow().is_empty());
+
+        peer.send_text(
+            json!({
+                "type": "ink.draw",
+                "id": "evt_ink",
+                "session": "s_1",
+                "ts": 3.0,
+                "data": {
+                    "shape": "rect",
+                    "params": {"x": 100, "y": 100, "w": 200, "h": 100},
+                    "coord_space": "norm_1000",
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        client.pump(Duration::from_millis(200)).unwrap();
+
+        assert_eq!(begin_pointer.load(Ordering::Relaxed), 0);
+        assert_eq!(finish_pointer.load(Ordering::Relaxed), 0);
+        assert_eq!(draw.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn session_key_reuses_persistent_ws_across_text_and_live_runs_cleanly() {
         use freefall_client_core::fakes;
         use freefall_client_core::session::VoiceOutput;
@@ -8898,9 +9267,9 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             true,
             "standard",
             true,
+            false,
+            false,
             true,
-            false,
-            false,
         );
         let live_key = build_session_key(
             4242,
@@ -8910,9 +9279,9 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             true,
             "standard",
             true,
+            false,
+            false,
             true,
-            false,
-            false,
         );
         assert_eq!(text_key, live_key);
 
@@ -9249,7 +9618,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             "ws close 4402",
             "another_stardive",
             "close 1008: this brain serves only the app that started it",
-            "锐识积分不足，请充值后恢复监听",
+            "锐识积分不足，请充值后恢复聆听",
         ] {
             let res = should_reconnect_live_disconnect(0, false, false, false, false, fatal);
             assert!(res.is_none(), "expected non-retryable for {fatal}");
@@ -9483,12 +9852,12 @@ fn spoken_authority_is_final_exact_and_bound_to_fresh_microphone_audio() {
 fn format_cancel_notice_maps_all_session_lock_reasons() {
     assert_eq!(
         format_cancel_notice("display_off"),
-        "已停止：显示器已关闭，已自动暂停监听。"
+        "已停止：显示器已关闭，已自动暂停聆听。"
     );
     for reason in ["lock", "screen_lock", "session_disconnect", "system_suspend"] {
         assert_eq!(
             format_cancel_notice(reason),
-            "已停止：系统锁屏或休眠，已自动停止监听。",
+            "已停止：系统锁屏或休眠，已自动停止聆听。",
             "reason={reason}"
         );
     }
@@ -9610,4 +9979,164 @@ fn dialogue_consent_requires_voice_request_and_live_mic_and_forbids_ui_approval(
     let (no_dec, no_status) = resolve_confirm_text(&pending, &cid, "取消", start + Duration::from_millis(100));
     assert_eq!(no_dec, Some((cid, false)));
     assert_eq!(no_status.unwrap(), "declined");
+}
+
+#[test]
+fn stardive_live_provider_gating_matches_macos_for_aligned_cruise_capture() {
+    assert!(is_stardive_live_provider(Some(RAIXIS_QWEN_LIVE)));
+    assert!(is_stardive_live_provider(Some("qwen-direct")));
+    assert!(is_stardive_live_provider(Some(
+        "qwen-direct:qwen3.8-omni-flash-realtime"
+    )));
+    assert!(is_stardive_live_provider(Some("  qwen-direct  ")));
+
+    assert!(!is_stardive_live_provider(None));
+    assert!(!is_stardive_live_provider(Some("")));
+    assert!(!is_stardive_live_provider(Some("   ")));
+    assert!(!is_stardive_live_provider(Some(RAIXIS_REALTIME_LIVE)));
+    assert!(!is_stardive_live_provider(Some(RAIXIS_SEED)));
+    assert!(!is_stardive_live_provider(Some("seed-realtime:1.3.0.0")));
+    assert!(!is_stardive_live_provider(Some("openai:gpt-5")));
+
+    // Drive + StarDive Qwen enables 32x32-aligned cruise; Background stays proportional
+    // because Windows Background does not advertise `seed.direct`.
+    assert!(should_align_cruise(Mode::Drive, Some(RAIXIS_QWEN_LIVE)));
+    assert!(should_align_cruise(Mode::Drive, Some("qwen-direct")));
+    assert!(should_align_cruise(
+        Mode::Drive,
+        Some("qwen-direct:qwen3.8-omni-flash-realtime")
+    ));
+    assert!(!should_align_cruise(Mode::Background, Some(RAIXIS_QWEN_LIVE)));
+    assert!(!should_align_cruise(Mode::Background, Some("qwen-direct")));
+    assert!(!should_align_cruise(Mode::Drive, None));
+    assert!(!should_align_cruise(Mode::Drive, Some(RAIXIS_REALTIME_LIVE)));
+    assert!(!should_align_cruise(Mode::Drive, Some(RAIXIS_SEED)));
+    assert!(!should_align_cruise(Mode::Drive, Some("openai:gpt-5")));
+
+    // Lifecycle transitions on the shared AtomicBool flag:
+    // StarDive Drive live -> turn exit reset -> idle UI turn -> StarDive Drive text ->
+    // non-StarDive classic text -> reconnect while muted (Drive vs Background).
+    let flag = Arc::new(AtomicBool::new(false));
+    flag.store(
+        should_align_cruise(Mode::Drive, Some(RAIXIS_QWEN_LIVE)),
+        Ordering::Release,
+    );
+    assert!(flag.load(Ordering::Acquire));
+    // RunLive exit resets flag so subsequent idle UI turns stay proportional.
+    flag.store(false, Ordering::Release);
+    assert!(!flag.load(Ordering::Acquire));
+    // StarDive Drive text re-enables alignment; classic BYOK text clears it cleanly.
+    flag.store(
+        should_align_cruise(Mode::Drive, Some(RAIXIS_QWEN_LIVE)),
+        Ordering::Release,
+    );
+    assert!(flag.load(Ordering::Acquire));
+    flag.store(should_align_cruise(Mode::Drive, None), Ordering::Release);
+    assert!(!flag.load(Ordering::Acquire));
+    // Reconnect while muted sets Drive=true, Background=false before unmute capture.
+    flag.store(
+        should_align_cruise(Mode::Drive, Some(RAIXIS_QWEN_LIVE)),
+        Ordering::Release,
+    );
+    assert!(flag.load(Ordering::Acquire));
+    flag.store(
+        should_align_cruise(Mode::Background, Some(RAIXIS_QWEN_LIVE)),
+        Ordering::Release,
+    );
+    assert!(!flag.load(Ordering::Acquire));
+}
+
+#[test]
+fn app_quit_host_gating_handoff_and_idle_tracker_parity() {
+    use freefall_client_core::protocol::brain::{AppQuit, AppQuitReason};
+
+    // Owner token + normal interactive request opts in to app.quit.
+    assert!(allows_app_quit_for_request(
+        &json!({"mode": "drive"}),
+        Some("owner-tok")
+    ));
+    // Missing or whitespace-only owner token fails closed.
+    assert!(!allows_app_quit_for_request(&json!({"mode": "drive"}), None));
+    assert!(!allows_app_quit_for_request(&json!({"mode": "drive"}), Some("")));
+    assert!(!allows_app_quit_for_request(&json!({"mode": "drive"}), Some("   ")));
+    // Demo, first-look, quiet, and self-test requests never opt in to app.quit.
+    assert!(!allows_app_quit_for_request(
+        &json!({"mode": "drive", "demo": true}),
+        Some("owner-tok")
+    ));
+    assert!(!allows_app_quit_for_request(
+        &json!({"mode": "drive", "firstLook": true}),
+        Some("owner-tok")
+    ));
+    assert!(!allows_app_quit_for_request(
+        &json!({"mode": "drive", "quiet": true}),
+        Some("owner-tok")
+    ));
+    assert!(!allows_app_quit_for_request(
+        &json!({"mode": "drive", "selfTest": true}),
+        Some("owner-tok")
+    ));
+
+    // SessionKey distinguishes allows_app_quit so a non-quit session is never reused as quit-capable.
+    let k_yes = build_session_key(
+        1,
+        "ws://127.0.0.1:8765",
+        Mode::Drive,
+        "screen:1",
+        true,
+        "standard",
+        true,
+        false,
+        true,
+        true,
+    );
+    let k_no = build_session_key(
+        1,
+        "ws://127.0.0.1:8765",
+        Mode::Drive,
+        "screen:1",
+        true,
+        "standard",
+        true,
+        false,
+        true,
+        false,
+    );
+    assert_ne!(k_yes, k_no);
+
+    // BrainEvent::AppQuit clears live turn handoff and immediately completes IdleTurnTracker.
+    let quit_ev = BrainEvent::AppQuit(AppQuit {
+        reason: Some(AppQuitReason::UserRequest),
+    });
+    assert!(event_clears_live_turn_handoff(&quit_ev));
+    let t0 = Instant::now();
+    let mut tracker = IdleTurnTracker::new(t0);
+    assert!(tracker.on_event(&quit_ev, t0 + Duration::from_millis(5)));
+
+    // Result helper detects silent self-quit return values cleanly.
+    assert!(is_app_quit_result(&Ok(json!({"text": "", "app_quit": true}))));
+    assert!(!is_app_quit_result(&Ok(json!({"text": "done"}))));
+    assert!(!is_app_quit_result(&Err("stopped".into())));
+
+    // Working -> Say -> Listening settles cleanly for both live_text and non-live_text
+    // when no tracked task is active, without prematurely aborting startup on an async Say
+    // (such as a pinned countdown finishing before Working arrives).
+    assert!(should_settle_on_listening(true, false, None));
+    assert!(should_settle_on_listening(true, true, None));
+    assert!(should_settle_on_listening(false, true, None));
+    assert!(!should_settle_on_listening(false, false, None));
+    assert!(!should_settle_on_listening(true, true, Some("active")));
+    assert!(!should_settle_on_listening(false, true, Some("active")));
+    assert!(!should_settle_on_listening(false, true, Some("stopped")));
+}
+
+#[test]
+fn muted_live_text_handoff_enables_frame_capture_while_muted_idle_stays_paused() {
+    // Muted + completely idle stays 0-capture (privacy + battery preserved).
+    assert!(!should_capture_live_frame(true, false, false));
+    // Muted + LiveText handoff armed (`busy_now = true`) immediately allows capture so Brain gets fresh frame.
+    assert!(should_capture_live_frame(true, false, true));
+    // Unmuted or active task continues capturing normally.
+    assert!(should_capture_live_frame(false, false, false));
+    assert!(should_capture_live_frame(true, true, false));
 }

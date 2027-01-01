@@ -4,7 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>StarDive 工作模式示意 — 一句语音，四种工作模式</title>
-  <link rel="icon" type="image/png" href="../../assets/img/stardive-mark.png" />
+  <link rel=\"icon\" type=\"image/svg+xml\" href=\"../../assets/img/stardive-mark.svg\" />
+  <link rel=\"alternate icon\" type=\"image/png\" href=\"../../assets/img/stardive-mark.png\" />
   <style>
     * { box-sizing: border-box; }
     html, body {
@@ -186,9 +187,9 @@
   </style>
 </head>
 <body>
-  <a id="returnBtn" href="../">
+  <a id="returnBtn" href="../../">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m11 5-7 7 7 7M4 12h16"/></svg>
-    <span id="returnLabel">返回产品介绍</span>
+    <span id="returnLabel">返回 StarDive</span>
   </a>
 
   <main id="stage" class="silent">
@@ -218,7 +219,7 @@
       const forcedDomain = params.get("domain");
       const ret = document.getElementById("returnBtn");
       if (forcedDomain && ret) {
-        ret.href = `../?domain=${encodeURIComponent(forcedDomain)}`;
+        ret.href = `../../?domain=${encodeURIComponent(forcedDomain)}`;
       }
 
       const isEn = (function () {

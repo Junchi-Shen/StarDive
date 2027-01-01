@@ -189,6 +189,12 @@ extension SettingsView {
                     .background(P.elevated)
                 }
             }
+            PreferenceSwitch(
+                tr("允许录屏捕捉灵动岛与回复", "Show Island & replies in screen recordings"),
+                tr("默认开启。关闭后，系统录屏、截屏与会议共享不会录到灵动岛和右上角回复；StarDive 本身默认始终看不到它们。",
+                   "On by default. When off, system screen recording, screenshots, and screen sharing hide the Island and top-right replies. StarDive itself never sees them by default."),
+                $state.floatingUIScreenRecordingVisible
+            )
             if !isOfficial {
                 PreferenceSwitch(tr("让模型看到 StarDive", "Show StarDive to the model"),
                                  tr("关闭后，模型看不到浮层与指针。", "When off, the model cannot see overlays or the pointer."), $state.letModelSeeFreefall)
@@ -219,6 +225,23 @@ extension SettingsView {
             let micOK = granted.microphone == .allowed || (!preview && mic.status == .authorized)
             let micRequest = preview ? granted.microphone == .notAsked : (perms.grants != nil ? granted.microphone == .notAsked : mic.status == .notDetermined)
             let focus = PermissionFocus.rows([granted.accessibility, screenOK, micOK])
+
+            if !preview, case .replacedSameInstall = runningConflict {
+                SeedCard(padding: 10, fill: P.warning, border: P.hold.opacity(0.32)) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Label(tr("检测到旧版进程仍在后台运行", "An older StarDive process is still running"),
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(T.callout.weight(.medium))
+                            .foregroundStyle(P.hold)
+                        Spacer(minLength: 8)
+                        Button(tr("关闭旧版", "Quit old copy")) {
+                            AppInstallLifecycle.terminateOtherCopies()
+                            runningConflict = AppInstallLifecycle.currentRunningConflict()
+                        }
+                        .buttonStyle(SeedSecondaryButton())
+                    }
+                }
+            }
 
             if !preview, case .differentInstall(let peers) = runningConflict {
                 SeedCard(padding: 10, fill: P.warning, border: P.hold.opacity(0.32)) {
@@ -755,7 +778,7 @@ private struct StarDiveReplayTools: View {
             Button(tr("前往语音设置", "Open voice settings")) { state.settingsPane = .voice }
                 .buttonStyle(SeedActionLink())
         } else {
-            PreferenceHint(tr("开始录制会同时开启监听，监听时向千问发送语音和共享画面。本机会持续保存麦克风原声、共享画面、模型收发和操作。停监听、停任务或断线后仍会录，直到你点「停止录制」，同时结束监听。回放可能含敏感内容，不会附在诊断报告中。",
+            PreferenceHint(tr("开始录制会同时开启聆听，聆听时向千问发送语音和共享画面。本机会持续保存麦克风原声、共享画面、模型收发和操作。暂停聆听、停任务或断线后仍会录，直到你点「停止录制」，同时结束聆听。回放可能含敏感内容，不会附在诊断报告中。",
                               "Recording starts live voice. While listening, Qwen receives voice and shared images. This Mac saves microphone audio, shared images, model messages and actions across pauses and reconnects. Stop Recording ends recording and listening. Replays may contain sensitive data and are excluded from diagnostics."))
             PreferenceRow("\(state.mode.title) · \(state.sharingScope)") {
                 Button {

@@ -276,9 +276,10 @@ def test_mid_session_memory_upgrade_preserves_in_flight_writes_without_errors(tm
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("write_kind", ["turn", "note", "checkpoint", "goal"])
 @pytest.mark.parametrize("backlog", [0, 2])
-def test_ready_memory_disable_precedes_disk_turn_dispatch(tmp_path, monkeypatch, backlog):
-    """A ready disable can revoke the next frame even while earlier writes drain."""
+def test_ready_memory_disable_precedes_disk_write_dispatch(tmp_path, monkeypatch, backlog, write_kind):
+    """A ready disable must precede the next disk submission, even after earlier writes drain."""
     from freefall.stardive.vision import scale_frame
 
     monkeypatch.setenv("STARDIVE_MEMORY_KEY", "X" * 32)
@@ -317,9 +318,17 @@ def test_ready_memory_disable_precedes_disk_turn_dispatch(tmp_path, monkeypatch,
                 patch.setattr(loop, "run_in_executor", observe_submit)
                 for i in range(backlog):
                     context.queue_note(f"earlier {i}")
-                frame = scale_frame(_jpeg(320, 200), frame_ts=1.0, seq=1, tier="cruise")
-                record = context.start_turn(user_text="last turn", frame=frame)
-                context.queue_turn(record, "click 200 300", "click->ok")
+                if write_kind == "turn":
+                    frame = scale_frame(_jpeg(320, 200), frame_ts=1.0, seq=1, tier="cruise")
+                    record = context.start_turn(user_text="last turn", frame=frame)
+                    context.queue_turn(record, "click 200 300", "click->ok")
+                elif write_kind == "note":
+                    context.queue_note("last note")
+                elif write_kind == "checkpoint":
+                    context._queue_checkpoint()
+                else:
+                    context.queue_goal("last goal", "active")
+                assert context.writes.qsize() > backlog
                 if not backlog:
                     loop.call_soon(disable)
                 await asyncio.wait_for(context.writes.join(), timeout=5.0)
@@ -327,7 +336,12 @@ def test_ready_memory_disable_precedes_disk_turn_dispatch(tmp_path, monkeypatch,
             assert events == ["submit"] * backlog + ["disable"]
             assert context.generation > generation
             assert not context._pending
-            assert context.store.table_counts()["history_items"] == 0
+            counts = context.store.table_counts()
+            assert counts["history_items"] == counts["history_blobs"] == counts["tasks"] == 0
+            assert counts["files"] == (1 if backlog else 0)
+            if backlog:
+                notes = context.store.read_file(context._prefix + "vfs/notes.md")
+                assert notes and "earlier 0" in notes and "earlier 1" in notes and "last note" not in notes
             assert agent.stats["write_failures"] == 0
         finally:
             await agent.close()
@@ -773,3 +787,235 @@ def test_delayed_turn_still_checks_queued_prompt_latest_prompt_and_goal(sensitiv
         assert ("fixture-input" in first.assistant_text) == (sensitive == "none")
     finally:
         store.close()
+
+
+def test_unscoped_notes_do_not_build_a_second_task_history():
+    from freefall.live.qwen_direct import _LiveContext
+
+    async def run():
+        ctx = _LiveContext(hydrate=False)
+
+        async def flush_note():
+            op = ctx.writes.get_nowait()
+            assert op is not None
+            try:
+                await ctx.persist(*op)
+            finally:
+                ctx.writes.task_done()
+            assert ctx.writes.empty()
+
+        try:
+            assert ctx.voice_floor is None
+            ctx.add_note("earlier sync")
+            ctx.queue_note("earlier queued")
+            await flush_note()
+            for text in ("earlier sync", "earlier queued"):
+                assert text in ctx._visible_live_notes()
+                assert text in ctx.store.read_file(ctx._prefix + "vfs/notes.md")
+            assert not ctx._scoped_note_lines
+            assert not ctx._scoped_notes
+
+            ctx.begin_voice(continuing=False)
+            assert ctx.voice_floor == 0
+            assert ctx._visible_live_notes() == ""
+            ctx.queue_note("current queued")
+            await flush_note()
+            ctx.add_note("current sync")
+            ctx.begin_voice(continuing=True)
+            visible = ctx._visible_live_notes()
+            assert "current queued" in visible and "current sync" in visible
+            assert "earlier" not in visible
+            ctx.begin_isolated_task()
+            assert ctx._visible_live_notes() == ""
+        finally:
+            ctx.store.close()
+
+    asyncio.run(run())
+
+
+def test_live_disk_writer_completes_while_shared_executor_is_busy(tmp_path, monkeypatch):
+    """A busy general worker must not strand memory, its callbacks or shutdown."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import ContextVar
+
+    from freefall.stardive.vision import scale_frame
+
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "X" * 32)
+    marker = ContextVar("test_writer_context", default=None)
+    initialized = []
+    monkeypatch.setattr(
+        "freefall.live.qwen_direct.configure_disk_worker", lambda: initialized.append(threading.get_ident())
+    )
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        holder: list[Session | None] = [None]
+        s = holder[0] = Session(Config(stt="none", provider="fake:scripted", data_dir=str(tmp_path)), _FakeWS(holder))
+        s.owner = True
+        s.set_memory("", enabled=True)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter([]), idle_disconnect_s=None)
+        marker.set("writer")
+        await agent.start()
+        ctx = agent.context
+        assert ctx.store.path != ":memory:"
+        await ctx.writes.join()
+        entered = asyncio.Event()
+        release = threading.Event()
+        seen = []
+        worker = threading.get_ident()
+
+        def occupy_shared_worker():
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(10)
+
+        def remember(label):
+            def write():
+                seen.append((label, threading.get_ident(), marker.get()))
+
+            return write
+
+        occupied = loop.run_in_executor(None, occupy_shared_worker)
+        try:
+            async with asyncio.timeout(3):
+                await entered.wait()
+                ctx._enqueue_write(None, remember("before"))
+                ctx.queue_goal("local task", "active")
+                frame = scale_frame(_jpeg(320, 200), frame_ts=1.0, seq=1, tier="cruise")
+                turn = ctx.start_turn(user_text="local request", frame=frame)
+                ctx.queue_turn(turn, "click 100 100", "click->ok")
+                ctx.queue_note("local note")
+                ctx._enqueue_write(None, remember("after"))
+                await ctx.writes.join()
+                assert not occupied.done()
+                assert [r[0] for r in seen] == ["before", "after"]
+                assert len({r[1] for r in seen}) == 1 and seen[0][1] != worker
+                assert all(r[2] == "writer" for r in seen)
+                assert initialized == [seen[0][1]]
+                assert agent.stats["write_failures"] == 0
+                assert ctx.store.table_counts()["history_items"] == 1
+                assert "local note" in ctx.store.read_file(ctx._prefix + "vfs/notes.md")
+                await agent.close()
+                assert agent._write_worker.done() and not occupied.done()
+        finally:
+            release.set()
+            await occupied
+            if not agent._write_worker.done():
+                await agent.close()
+
+    asyncio.run(run())
+
+
+def test_checkpoint_serialization_is_off_loop_and_bound_to_enqueue_time(tmp_path, monkeypatch):
+    """Capture the original state even if more input arrives before the writer runs."""
+    from freefall.stardive import context as memory
+
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "X" * 32)
+
+    async def run():
+        holder: list[Session | None] = [None]
+        s = holder[0] = Session(Config(stt="none", provider="fake:scripted", data_dir=str(tmp_path)), _FakeWS(holder))
+        s.owner = True
+        s.set_memory("", enabled=True)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter([]), idle_disconnect_s=None)
+        await agent.start()
+        ctx = agent.context
+        try:
+            await ctx.writes.join()
+            loop_thread = threading.get_ident()
+            ctx.record_user_intent("review", step_id=1, persist=False)
+            ctx._live_actions.append("before")
+            expected = ctx.checkpoint_payload()
+            encode = memory.json.dumps
+            calls = []
+
+            def record(payload, *args, **kwargs):
+                if isinstance(payload, dict) and "steering_notes" in payload and "step_counter" in payload:
+                    calls.append(threading.get_ident())
+                return encode(payload, *args, **kwargs)
+
+            monkeypatch.setattr(memory.json, "dumps", record)
+            ctx._queue_checkpoint()
+            assert not calls
+            ctx._live_actions.append("after")
+            ctx.record_user_intent("revised", step_id=2, persist=False)
+            async with asyncio.timeout(3):
+                await ctx.writes.join()
+            assert len(calls) == 1 and calls[0] != loop_thread
+            assert ctx.store.read_file(ctx._prefix + memory.CHECKPOINT_VFS_PATH) == expected
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_first_disk_handoff_yields_while_real_input_is_still_being_enqueued(tmp_path, monkeypatch):
+    """Use actual loop turns and enqueue order, without depending on machine speed."""
+    from freefall.live import qwen_direct as live
+
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "X" * 32)
+
+    async def run():
+        holder: list[Session | None] = [None]
+        s = holder[0] = Session(Config(stt="none", provider="fake:scripted", data_dir=str(tmp_path)), _FakeWS(holder))
+        s.owner = True
+        s.set_memory("", enabled=True)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter([]), idle_disconnect_s=None)
+        await agent.start()
+        try:
+            ctx = agent.context
+            await ctx.writes.join()
+            assert ctx.store.path != ":memory:"
+            pending = []
+            original = ctx.submit_disk
+
+            def submit(job):
+                pending.append(ctx.writes.qsize())
+                return original(job)
+
+            monkeypatch.setattr(ctx, "submit_disk", submit)
+            with monkeypatch.context() as patch:
+                patch.setattr(live, "time", SimpleNamespace(monotonic=lambda: 1.0))
+                for index in range(5):
+                    ctx.queue_note(f"ordered {index}")
+                    if index > 0:
+                        await asyncio.sleep(0)
+                async with asyncio.timeout(3):
+                    await ctx.writes.join()
+            assert pending == [4, 3, 2, 1, 0]
+            lines = ctx.store.read_file(ctx._prefix + "vfs/notes.md").splitlines()
+            assert [s.split("ordered ")[-1] for s in lines] == list("01234")
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("from_idle", "revoke", "ticks"), [(True, False, 3), (True, True, 1), (False, False, 1)])
+def test_an_input_burst_cannot_starve_disk_or_ignore_revocation(monkeypatch, from_idle, revoke, ticks):
+    from freefall.live import qwen_direct as live
+
+    async def run():
+        count = 0
+        waiting = asyncio.Queue()
+        waiting.put_nowait(1)
+        ctx = SimpleNamespace(writes=waiting, _rev=1)
+        yield_once = asyncio.sleep
+
+        async def growing(seconds):
+            nonlocal count
+            assert seconds == 0
+            count += 1
+            assert count <= 3
+            waiting.put_nowait(count)
+            if revoke:
+                ctx._rev += 1
+            await yield_once(0)
+
+        monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: count * 0.008))
+        monkeypatch.setattr(live, "asyncio", SimpleNamespace(sleep=growing))
+        await live._LiveContext._yield_to_input(ctx, 1, from_idle)
+        assert count == ticks
+        assert waiting.qsize() == ticks + 1
+
+    asyncio.run(run())

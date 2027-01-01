@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::ax_guard::{self, AxReadOutcome, AxTargetSnapshot, LocalRiskDecision};
@@ -1678,6 +1679,167 @@ fn windows_open_app_emits_canonical_workspace_receipt_and_run_interrupt_uses_can
 }
 
 #[test]
+fn windows_open_app_emits_opened_bundle_and_forces_client_state_sync() {
+    struct StaticFrontProbe;
+    impl freefall_client_core::privacy::ProcessProbe for StaticFrontProbe {
+        fn start_time(&self, _pid: u32) -> Option<u64> {
+            Some(1)
+        }
+        fn frontmost(&self) -> Option<Option<TargetBinding>> {
+            Some(Some(TargetBinding { pid: 42, start_time: 1 }))
+        }
+        fn frontmost_bundle(&self, _binding: TargetBinding) -> Option<String> {
+            Some("chrome.exe".into())
+        }
+        fn pointer(&self) -> Option<freefall_client_core::protocol::Point> {
+            Some(freefall_client_core::protocol::Point { x: 100.0, y: 100.0 })
+        }
+    }
+
+    struct OpenBundleInput {
+        via: Option<&'static str>,
+        bundle: Option<String>,
+    }
+    impl freefall_client_core::backend::Input for OpenBundleInput {
+        fn name(&self) -> &'static str {
+            "win32"
+        }
+        fn supports_open_app(&self) -> bool {
+            true
+        }
+        fn open_app(&mut self, name: &str) -> Result<(), String> {
+            self.via = None;
+            self.bundle = None;
+            match name {
+                "Chrome" => {
+                    self.via = Some("workspace:app");
+                    self.bundle = Some("chrome.exe".into());
+                    Ok(())
+                }
+                "https://example.org" => {
+                    self.via = Some("workspace:url");
+                    self.bundle = Some("chrome.exe".into());
+                    Ok(())
+                }
+                _ => Err("open_not_found".into()),
+            }
+        }
+        fn take_posted_via(&mut self) -> Option<&'static str> {
+            self.via.take()
+        }
+        fn take_opened_bundle(&mut self) -> Option<String> {
+            self.bundle.take()
+        }
+        fn post(
+            &mut self,
+            _events: &[PlannedEvent],
+            _mode: Mode,
+            _target: Option<TargetBinding>,
+        ) -> Result<&'static str, String> {
+            Ok("hid-events")
+        }
+        fn held(&self) -> Vec<String> {
+            vec![]
+        }
+        fn release_all(&mut self) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+    }
+
+    let (client_tx, mut peer) = mem_pair();
+    let (mut backends, _) = fakes::backends();
+    backends.input = Box::new(OpenBundleInput {
+        via: None,
+        bundle: None,
+    });
+    backends.probe = Box::new(StaticFrontProbe);
+    let token = "0123456789abcdef0123456789abcdef";
+    let mut cfg = ClientConfig::new("stardive-windows/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.platform = Some("windows".into());
+    cfg.owner_token = Some(token.into());
+    let mut client = Client::new(cfg, client_tx, backends);
+
+    let peer_handle = std::thread::spawn(move || {
+        let mut nonce = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while nonce.is_none() && Instant::now() < deadline {
+            for env in drain_text_envelopes(&mut peer) {
+                if env.kind == ev::SESSION_CREATE {
+                    nonce = env.data["owner_nonce"].as_str().map(String::from);
+                }
+            }
+            if nonce.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let nonce = nonce.expect("expected session.create with owner_nonce");
+        let proof = freefall_client_core::owner::proof(token, freefall_client_core::owner::Role::Brain, &nonce);
+        send_brain_event(
+            &mut peer,
+            ev::SESSION_CREATED,
+            json!({ "session": "s_open_bundle", "brain": "freefall/0.2", "owner_proof": proof }),
+        );
+        peer
+    });
+    client.start(Duration::from_secs(2)).unwrap();
+    let mut peer = peer_handle.join().unwrap();
+    let _ = drain_text_envelopes(&mut peer);
+
+    // Pre-sync identical state so deduplicating sync_state() would otherwise suppress emission.
+    client.sync_state().unwrap();
+    let pre_states: Vec<Envelope> = drain_text_envelopes(&mut peer)
+        .into_iter()
+        .filter(|e| e.kind == ev::CLIENT_STATE)
+        .collect();
+    assert_eq!(pre_states.len(), 1);
+
+    send_brain_event(
+        &mut peer,
+        ev::COMMANDS,
+        json!({ "cmds": [{ "cmd_id": "c_open_bundle", "line": "open \"Chrome\"", "mode": "drive" }] }),
+    );
+    client.pump(Duration::from_millis(200)).unwrap();
+
+    let envelopes = drain_text_envelopes(&mut peer);
+    let receipt = envelopes
+        .iter()
+        .find(|e| e.kind == ev::COMMAND_RESULTS)
+        .and_then(|e| e.data["results"].as_array())
+        .and_then(|a| a.first())
+        .expect("expected command.results for open Chrome");
+    assert_eq!(receipt["ok"], true);
+    assert_eq!(receipt["observed"]["via"], "workspace");
+    assert_eq!(receipt["observed"]["open"], "app");
+    assert_eq!(receipt["observed"]["opened_app"], "Chrome");
+    assert_eq!(receipt["observed"]["opened_bundle"], "chrome.exe");
+
+    let post_states: Vec<&Envelope> = envelopes.iter().filter(|e| e.kind == ev::CLIENT_STATE).collect();
+    assert_eq!(
+        post_states.len(),
+        1,
+        "successful open(app) must force-publish client.state even when frontmost_bundle is unchanged"
+    );
+    assert_eq!(post_states[0].data["frontmost_bundle"], "chrome.exe");
+
+    // Non-app URL open must NOT leak opened_bundle into receipt.
+    send_brain_event(
+        &mut peer,
+        ev::COMMANDS,
+        json!({ "cmds": [{ "cmd_id": "c_open_url", "line": "open \"https://example.org\"", "mode": "drive" }] }),
+    );
+    client.pump(Duration::from_millis(200)).unwrap();
+    let url_receipt = drain_text_envelopes(&mut peer)
+        .into_iter()
+        .find(|e| e.kind == ev::COMMAND_RESULTS)
+        .and_then(|e| e.data["results"].as_array().cloned())
+        .and_then(|a| a.into_iter().next())
+        .expect("expected command.results for open url");
+    assert_eq!(url_receipt["observed"]["open"], "url");
+    assert!(url_receipt["observed"].get("opened_bundle").is_none());
+}
+
+#[test]
 fn error_feedback_and_command_result_schema_cases_match_rust_protocol() {
     use freefall_protocol::{BrainEvent, brain::ClientEvent};
 
@@ -1744,4 +1906,1040 @@ fn error_feedback_and_command_result_schema_cases_match_rust_protocol() {
             "{scid}: Rust ClientEvent::decode mismatch: {decoded:?}"
         );
     }
+}
+
+#[test]
+fn open_resolution_contract_fixture_and_sanitized_open_diagnostics() {
+    // 1. Validate protocol/client-contract/open_resolution.json schema and coverage.
+    let doc: Value = load_contract_json("open_resolution.json");
+    assert_eq!(doc["schema"], 1);
+    let url_cases = doc["url_cases"].as_array().expect("url_cases must be array");
+    let folder_cases = doc["folder_cases"].as_array().expect("folder_cases must be array");
+    let app_cases = doc["app_cases"].as_array().expect("app_cases must be array");
+    assert!(url_cases.len() >= 8);
+    assert!(folder_cases.len() >= 5);
+    assert!(app_cases.len() >= 7);
+
+    let browser_queries = doc["default_browser_queries"]
+        .as_array()
+        .expect("default_browser_queries array");
+    assert!(browser_queries.len() >= 7);
+    let mut seen_ids = BTreeSet::new();
+    for c in url_cases
+        .iter()
+        .chain(folder_cases.iter())
+        .chain(browser_queries.iter())
+        .chain(app_cases.iter())
+    {
+        let cid = c["id"].as_str().expect("case id").to_string();
+        assert!(seen_ids.insert(cid.clone()), "duplicate open_resolution id {cid}");
+        assert!(
+            c["rule"].as_str().is_some_and(|r| r.starts_with("R-OPEN-")),
+            "{cid}: rule must start with R-OPEN-"
+        );
+    }
+
+    // 2. Verify CAP-OPEN-01 and CAP-PRIM-04 are registered as implemented on both macOS and Windows.
+    let matrix: ParityMatrixFile = load_contract_json("parity_matrix.json");
+    for cap_id in ["CAP-OPEN-01", "CAP-PRIM-04"] {
+        let cap = matrix
+            .capabilities
+            .iter()
+            .find(|c| c["id"].as_str() == Some(cap_id))
+            .unwrap_or_else(|| panic!("parity_matrix.json missing {cap_id}"));
+        for side in ["macos", "windows"] {
+            assert_eq!(cap[side]["status"].as_str(), Some("implemented"), "{cap_id}.{side}");
+            for field in ["code", "tests"] {
+                let paths = cap[side][field]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{cap_id}.{side}.{field} missing"));
+                assert!(!paths.is_empty(), "{cap_id}.{side}.{field} must not be empty");
+                for p in paths {
+                    let rel = p.as_str().expect("path string");
+                    assert!(repo_root().join(rel).exists(), "{cap_id}.{side}.{field}: missing {rel}");
+                }
+            }
+        }
+    }
+
+    // 3. Exercise Client `open` receipts (app / url / draft / folder), task-ID scoping, and secret-free open_diag logs.
+    let task_id_events: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    struct OpenContractInput {
+        last_via: Option<&'static str>,
+        task_id_events: Arc<Mutex<Vec<Option<String>>>>,
+    }
+    impl freefall_client_core::backend::Input for OpenContractInput {
+        fn set_task_id(&mut self, task_id: Option<&str>) {
+            self.task_id_events.lock().unwrap().push(task_id.map(str::to_owned));
+        }
+        fn name(&self) -> &'static str {
+            "win32"
+        }
+        fn supports_open_app(&self) -> bool {
+            true
+        }
+        fn open_app(&mut self, name: &str) -> Result<(), String> {
+            self.last_via = None;
+            match name {
+                "Notepad" => Ok(()),
+                // Query "Music" matches a folder alias name, but backend resolves it as an app (`workspace:app`).
+                "Music" => {
+                    self.last_via = Some("workspace:app");
+                    Ok(())
+                }
+                "https://example.com" => {
+                    self.last_via = Some("workspace:url");
+                    Ok(())
+                }
+                "mailto:user@example.com?subject=hi" => {
+                    self.last_via = Some("workspace:draft");
+                    Ok(())
+                }
+                "desktop" => {
+                    self.last_via = Some("workspace:folder");
+                    Ok(())
+                }
+                "SecretMissingApp123" => Err("open_not_found".into()),
+                "SecretAmbiguousApp456" => Err("ambiguous_app".into()),
+                "file:///etc/passwd" => Err("open_scheme_refused".into()),
+                "https://user:pass@example.com" => Err("open_invalid_url".into()),
+                _ => Err("open_not_found".into()),
+            }
+        }
+        fn open_state(&self) -> &'static str {
+            "foreground"
+        }
+        fn take_posted_via(&mut self) -> Option<&'static str> {
+            self.last_via.take()
+        }
+        fn post(
+            &mut self,
+            _events: &[PlannedEvent],
+            _mode: Mode,
+            _target: Option<TargetBinding>,
+        ) -> Result<&'static str, String> {
+            Ok("hid-events")
+        }
+        fn held(&self) -> Vec<String> {
+            vec![]
+        }
+        fn release_all(&mut self) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+    }
+
+    let (client_tx, mut peer) = mem_pair();
+    let (mut backends, _) = fakes::backends();
+    backends.input = Box::new(OpenContractInput {
+        last_via: None,
+        task_id_events: Arc::clone(&task_id_events),
+    });
+    let token = "fedcba9876543210fedcba9876543210";
+    let mut cfg = ClientConfig::new("stardive-windows/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.platform = Some("windows".into());
+    cfg.owner_token = Some(token.into());
+    let mut client = Client::new(cfg, client_tx, backends);
+
+    let peer_handle = std::thread::spawn(move || {
+        let mut nonce = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while nonce.is_none() && Instant::now() < deadline {
+            for env in drain_text_envelopes(&mut peer) {
+                if env.kind == ev::SESSION_CREATE {
+                    nonce = env.data["owner_nonce"].as_str().map(String::from);
+                }
+            }
+            if nonce.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let nonce = nonce.expect("expected session.create with owner_nonce");
+        let proof = freefall_client_core::owner::proof(token, freefall_client_core::owner::Role::Brain, &nonce);
+        send_brain_event(
+            &mut peer,
+            ev::SESSION_CREATED,
+            json!({ "session": "s_open_contract", "brain": "freefall/0.2", "owner_proof": proof }),
+        );
+        peer
+    });
+    client.start(Duration::from_secs(2)).unwrap();
+    let mut peer = peer_handle.join().unwrap();
+    let _ = drain_text_envelopes(&mut peer);
+
+    let cases = [
+        ("o_app", "open \"Notepad\"", true, Some("app"), Some("Notepad"), None),
+        // Backend-reported `workspace:app` for "Music" MUST emit `open: "app"` (never guess "folder"),
+        // and internal `"workspace:app"` MUST never leak onto wire `via`.
+        ("o_music_app", "open \"Music\"", true, Some("app"), Some("Music"), None),
+        ("o_url", "open \"https://example.com\"", true, Some("url"), None, None),
+        (
+            "o_draft",
+            "open \"mailto:user@example.com?subject=hi\"",
+            true,
+            Some("draft"),
+            None,
+            None,
+        ),
+        ("o_dir", "open \"desktop\"", true, Some("folder"), None, None),
+        (
+            "o_miss",
+            "open \"SecretMissingApp123\"",
+            false,
+            None,
+            None,
+            Some("open_not_found"),
+        ),
+        (
+            "o_ambig",
+            "open \"SecretAmbiguousApp456\"",
+            false,
+            None,
+            None,
+            Some("ambiguous_app"),
+        ),
+        (
+            "o_scheme",
+            "open \"file:///etc/passwd\"",
+            false,
+            None,
+            None,
+            Some("open_scheme_refused"),
+        ),
+        (
+            "o_invalid",
+            "open \"https://user:pass@example.com\"",
+            false,
+            None,
+            None,
+            Some("open_invalid_url"),
+        ),
+    ];
+
+    for (cmd_id, line, expect_ok, expect_open, expect_app, expect_err) in cases {
+        send_brain_event(
+            &mut peer,
+            ev::COMMANDS,
+            json!({ "cmds": [{ "cmd_id": cmd_id, "line": line, "mode": "drive" }] }),
+        );
+        client.pump(Duration::from_millis(200)).unwrap();
+        let (receipts, nacks) = drain_receipts_and_nacks(&mut peer);
+        assert!(nacks.is_empty(), "{cmd_id}: unexpected NACKs {nacks:?}");
+        assert_eq!(receipts.len(), 1, "{cmd_id}: expected 1 receipt");
+        let r = &receipts[0].1;
+        assert_eq!(r["ok"], expect_ok, "{cmd_id}: {r}");
+        if expect_ok {
+            assert_eq!(r["observed"]["via"], "workspace", "{cmd_id}");
+            assert_eq!(r["observed"]["open"].as_str(), expect_open, "{cmd_id}");
+            assert_eq!(
+                r["observed"].get("opened_app").and_then(Value::as_str),
+                expect_app,
+                "{cmd_id}"
+            );
+        } else {
+            assert_eq!(r["error"].as_str(), expect_err, "{cmd_id}");
+            assert_eq!(r["observed"]["via"], "none", "{cmd_id}");
+            assert_eq!(r["observed"]["posted"], "0", "{cmd_id}");
+        }
+    }
+
+    // Verify sanitized open_diag records were logged WITHOUT leaking raw queries, credentials, or paths.
+    let joined_log = client.log.join("\n");
+    for expected in [
+        "open_diag code=open_not_found query_kind=app",
+        "open_diag code=ambiguous_app query_kind=app",
+        "open_diag code=open_scheme_refused query_kind=url",
+        "open_diag code=open_invalid_url query_kind=url",
+    ] {
+        assert!(
+            joined_log.contains(expected),
+            "client.log missing sanitized diagnostic {expected:?}; log=\n{joined_log}"
+        );
+    }
+    for secret in [
+        "SecretMissingApp123",
+        "SecretAmbiguousApp456",
+        "/etc/passwd",
+        "user:pass",
+    ] {
+        assert!(
+            !joined_log.contains(secret),
+            "client.log leaked sensitive open query token {secret:?}; log=\n{joined_log}"
+        );
+    }
+
+    // 4. Verify `task.updated` drives `Input::set_task_id` strictly at task boundaries (1:1 with macOS).
+    send_brain_event(
+        &mut peer,
+        ev::TASK_UPDATED,
+        json!({ "task_id": "t-1", "state": "active", "title": "open browser" }),
+    );
+    client.pump(Duration::from_millis(100)).unwrap();
+    // Stale completion for a different task must not clear active task t-1.
+    send_brain_event(
+        &mut peer,
+        ev::TASK_UPDATED,
+        json!({ "task_id": "t-old", "state": "done", "title": "old" }),
+    );
+    client.pump(Duration::from_millis(100)).unwrap();
+    // Switching directly to t-2 and then finishing t-2 updates and clears task ID.
+    send_brain_event(
+        &mut peer,
+        ev::TASK_UPDATED,
+        json!({ "task_id": "t-2", "state": "active", "title": "next" }),
+    );
+    client.pump(Duration::from_millis(100)).unwrap();
+    send_brain_event(
+        &mut peer,
+        ev::TASK_UPDATED,
+        json!({ "task_id": "t-2", "state": "done", "title": "next" }),
+    );
+    client.pump(Duration::from_millis(100)).unwrap();
+    assert_eq!(
+        *task_id_events.lock().unwrap(),
+        vec![Some("t-1".to_string()), Some("t-2".to_string()), None]
+    );
+}
+
+#[test]
+fn cap_vision_01_aligned_cruise_size_matches_shared_tile_grid_parity_fixture() {
+    use freefall_client_core::tile_diff::{aligned_cruise_size, matches_capture_sizes};
+
+    #[derive(Deserialize)]
+    struct GridCase {
+        #[serde(rename = "widthPt")]
+        width_pt: f64,
+        #[serde(rename = "heightPt")]
+        height_pt: f64,
+        scale: f64,
+        width: u32,
+        height: u32,
+    }
+
+    let fixture_path = repo_root().join("tests/fixtures/tile_grid_parity.json");
+    let cases: Vec<GridCase> = serde_json::from_str(
+        &std::fs::read_to_string(&fixture_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", fixture_path.display())),
+    )
+    .expect("valid tile_grid_parity.json");
+    assert!(cases.len() >= 25, "expected >=25 tile grid parity cases");
+
+    for case in &cases {
+        let phys_w = (case.width_pt * case.scale).trunc().max(0.0) as u32;
+        let phys_h = (case.height_pt * case.scale).trunc().max(0.0) as u32;
+        let got = aligned_cruise_size(phys_w, phys_h);
+        assert_eq!(
+            got,
+            (case.width, case.height),
+            "aligned_cruise_size mismatch for {}x{} @{}x (phys {}x{})",
+            case.width_pt,
+            case.height_pt,
+            case.scale,
+            phys_w,
+            phys_h
+        );
+    }
+
+    // Verify cross-scale Gate 3 size matching across common Windows/macOS cruise <-> inspect pairs.
+    for (inspect, cruise) in [
+        ((2048, 1152), (1152, 640)),
+        ((2560, 1440), (1152, 640)),
+        ((1920, 1080), (1152, 640)),
+        ((2048, 857), (1312, 544)),
+        ((1152, 2048), (640, 1152)),
+        ((2048, 1330), (1088, 704)),
+        ((2048, 1122), (1152, 640)),
+    ] {
+        assert!(
+            matches_capture_sizes(inspect.0, inspect.1, cruise.0, cruise.1),
+            "expected inspect {inspect:?} to match cruise {cruise:?}"
+        );
+        assert!(
+            matches_capture_sizes(cruise.0, cruise.1, inspect.0, inspect.1),
+            "expected cruise {cruise:?} to match inspect {inspect:?}"
+        );
+    }
+    assert!(!matches_capture_sizes(1184, 640, 1152, 640));
+    assert!(!matches_capture_sizes(1280, 720, 1024, 1024));
+
+    // Verify CAP-VISION-01 is registered as implemented on both macOS and Windows in parity_matrix.json.
+    let matrix: Value = load_contract_json("parity_matrix.json");
+    let cap = matrix["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "CAP-VISION-01")
+        .expect("parity_matrix.json missing CAP-VISION-01");
+    assert_eq!(cap["rule"], "R-TIME-11");
+    assert_eq!(cap["macos"]["status"], "implemented");
+    assert_eq!(cap["windows"]["status"], "implemented");
+}
+
+#[test]
+fn cap_quit_01_rust_client_matches_self_quit_cases() {
+    use freefall_client_core::owner;
+    use freefall_client_core::protocol::BrainEvent;
+    use freefall_client_core::session::VoiceOutput;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Deserialize)]
+    struct SelfQuitWireCase {
+        id: String,
+        rule: String,
+        data: Value,
+        expect_valid: bool,
+    }
+    #[derive(Deserialize)]
+    struct SelfQuitCapCase {
+        id: String,
+        rule: String,
+        allows_app_quit: bool,
+        has_owner_token: bool,
+        #[serde(default)]
+        blank_owner_token: bool,
+        expect_advertised: bool,
+    }
+    #[derive(Deserialize)]
+    struct SelfQuitGateCase {
+        id: String,
+        rule: String,
+        allows_app_quit: bool,
+        #[serde(default)]
+        has_owner_token: Option<bool>,
+        owner_verified: bool,
+        stopped: bool,
+        screens_asleep: bool,
+        takeover_active: bool,
+        data: Value,
+        expect_accept: bool,
+        expect_voice_flushed: bool,
+        expect_input_released: bool,
+        expect_nack_sent: bool,
+    }
+    #[derive(Deserialize)]
+    struct SelfQuitFile {
+        schema: u32,
+        wire_cases: Vec<SelfQuitWireCase>,
+        capability_cases: Vec<SelfQuitCapCase>,
+        client_gate_cases: Vec<SelfQuitGateCase>,
+    }
+
+    struct FlushCounter {
+        pushed: Arc<AtomicUsize>,
+        flushed: Arc<AtomicUsize>,
+    }
+    impl VoiceOutput for FlushCounter {
+        fn push_pcm16(&mut self, _ts: f64, _seq: u32, _pcm: &[u8]) {
+            self.pushed.fetch_add(1, Ordering::Relaxed);
+        }
+        fn flush(&mut self) {
+            self.flushed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let fixture: SelfQuitFile =
+        serde_json::from_value(load_contract_json("self_quit_cases.json")).expect("valid self_quit_cases.json");
+    assert_eq!(fixture.schema, 1);
+
+    // 1. Wire cases
+    for c in &fixture.wire_cases {
+        assert_eq!(c.rule, "R-QUIT-01", "{}", c.id);
+        let raw = json!({
+            "type": ev::APP_QUIT,
+            "id": "evt_quit",
+            "session": "s_quit",
+            "ts": 1.0,
+            "data": c.data,
+        })
+        .to_string();
+        let parsed = BrainEvent::parse(&raw);
+        assert_eq!(
+            matches!(parsed, Ok(BrainEvent::AppQuit(_))),
+            c.expect_valid,
+            "{}: parsed={parsed:?}",
+            c.id
+        );
+    }
+
+    // Helper: perform real start() handshake (with optional HMAC owner proof).
+    fn start_client(
+        allows_app_quit: bool,
+        owner_token: Option<&str>,
+        answer_owner_proof: bool,
+    ) -> (
+        Client<MemTransport>,
+        MemTransport,
+        fakes::FakeHandles,
+        Vec<String>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
+        let (client_end, peer) = mem_pair();
+        let (backends, handles) = fakes::backends();
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.mode = Mode::Drive;
+        cfg.allows_app_quit = allows_app_quit;
+        cfg.takeover_cooldown_secs = 0.05;
+        cfg.owner_token = owner_token.map(str::to_string);
+        let mut client = Client::new(cfg, client_end, backends);
+        let push_count = Arc::new(AtomicUsize::new(0));
+        let flush_count = Arc::new(AtomicUsize::new(0));
+        client.set_voice_output(Box::new(FlushCounter {
+            pushed: Arc::clone(&push_count),
+            flushed: Arc::clone(&flush_count),
+        }));
+
+        let token_owned = owner_token.map(str::to_string);
+        let mut peer_bg = peer;
+        let handle = std::thread::spawn(move || {
+            let Some(Incoming::Text(raw)) = peer_bg.recv(Duration::from_secs(2)).unwrap() else {
+                panic!("missing session.create");
+            };
+            let env: Envelope = serde_json::from_str(&raw).unwrap();
+            assert_eq!(env.kind, ev::SESSION_CREATE);
+            let caps: Vec<String> = env.data["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            let mut created = json!({ "session": "s_quit", "brain": "freefall/0.2" });
+            if answer_owner_proof
+                && let (Some(tok), Some(nonce)) = (token_owned.as_deref(), env.data["owner_nonce"].as_str())
+            {
+                created["owner_proof"] = json!(owner::proof(tok, owner::Role::Brain, nonce));
+            }
+            send_brain_event(&mut peer_bg, ev::SESSION_CREATED, created);
+            (peer_bg, caps)
+        });
+        let start_res = client.start(Duration::from_secs(2));
+        if owner_token.is_some() && !answer_owner_proof {
+            assert!(start_res.is_err(), "unverified owner handshake must fail start()");
+        } else {
+            start_res.unwrap();
+        }
+        let (peer_back, caps) = handle.join().unwrap();
+        (client, peer_back, handles, caps, push_count, flush_count)
+    }
+
+    // 2. Capability cases
+    for c in &fixture.capability_cases {
+        assert_eq!(c.rule, "R-QUIT-01", "{}", c.id);
+        let tok = if !c.has_owner_token {
+            None
+        } else if c.blank_owner_token {
+            Some("   ")
+        } else {
+            Some("owner-contract-token")
+        };
+        let (_client, _peer, _handles, caps, _pushes, _flushes) = start_client(c.allows_app_quit, tok, tok.is_some());
+        assert_eq!(
+            caps.iter().any(|cap| cap == ev::APP_QUIT),
+            c.expect_advertised,
+            "{}: caps={caps:?}",
+            c.id
+        );
+    }
+
+    // 3. Fail-closed client gate cases
+    for c in &fixture.client_gate_cases {
+        assert_eq!(c.rule, "R-QUIT-01", "{}", c.id);
+        let has_token = c.has_owner_token.unwrap_or(c.owner_verified);
+        let tok = if has_token { Some("owner-contract-token") } else { None };
+        let (mut client, mut peer, handles, _caps, _push_count, flush_count) =
+            start_client(c.allows_app_quit, tok, c.owner_verified);
+        let _ = drain_text_envelopes(&mut peer);
+
+        // Pre-hold a key so we verify silent release only on accepted app.quit.
+        let hold_shift = PlannedEvent::KeyDown { key: "shift".into() };
+        handles.held.borrow_mut().apply(&hold_shift);
+        if c.stopped {
+            client.send_user_stop().unwrap();
+            let _ = drain_text_envelopes(&mut peer);
+            flush_count.store(0, Ordering::Relaxed);
+            handles.held.borrow_mut().apply(&hold_shift);
+        }
+        if c.screens_asleep {
+            client.set_display_asleep(true);
+            let _ = drain_text_envelopes(&mut peer);
+            flush_count.store(0, Ordering::Relaxed);
+            handles.held.borrow_mut().apply(&hold_shift);
+        }
+        if c.takeover_active {
+            client
+                .final_gate()
+                .record_interrupt_with_takeover(client.now(), false, true);
+        }
+
+        send_brain_event(&mut peer, ev::APP_QUIT, c.data.clone());
+        let ev = client.pump(Duration::from_millis(200)).unwrap();
+        let accepted = matches!(ev, Some(BrainEvent::AppQuit(_)));
+        assert_eq!(accepted, c.expect_accept, "{}: got {ev:?}", c.id);
+
+        let flushed = flush_count.load(Ordering::Relaxed) > 0;
+        assert_eq!(flushed, c.expect_voice_flushed, "{}: flush mismatch", c.id);
+
+        let released = handles.held.borrow().is_empty();
+        // When `screens_asleep` is true, `R-LIFE-01` (`on_screen_unavailable_transition`)
+        // independently releases held keys during `pump()` even though `app.quit` is rejected.
+        if !c.screens_asleep {
+            assert_eq!(released, c.expect_input_released, "{}: held release mismatch", c.id);
+        }
+
+        let (_receipts, nacks) = drain_receipts_and_nacks(&mut peer);
+        assert_eq!(!nacks.is_empty(), c.expect_nack_sent, "{}: nacks={nacks:?}", c.id);
+
+        // Duplicate back-to-back app.quit frame on an already-accepted session must coalesce (dropped).
+        if c.expect_accept {
+            send_brain_event(&mut peer, ev::APP_QUIT, c.data.clone());
+            let dup = client.pump(Duration::from_millis(100)).unwrap();
+            assert!(dup.is_none(), "{}: duplicate app.quit must be coalesced", c.id);
+        }
+    }
+
+    // 4. Takeover recovery & post-app.quit audio/command fencing & start() state reset.
+    {
+        let (mut client, mut peer, _handles, _caps, push_count, _flush_count) =
+            start_client(true, Some("owner-contract-token"), true);
+        let _ = drain_text_envelopes(&mut peer);
+
+        // stop_live_task() sets both sticky `interrupted` (for runner.rs) and transient `takeover_pending`.
+        client.stop_live_task().unwrap();
+        let _ = drain_text_envelopes(&mut peer);
+        assert!(client.interrupted());
+
+        // Even after cooldown expires, `takeover_pending` still blocks app.quit until a new turn/Listening boundary.
+        std::thread::sleep(Duration::from_millis(80));
+        send_brain_event(&mut peer, ev::APP_QUIT, json!({ "reason": "user_request" }));
+        assert!(
+            client.pump(Duration::from_millis(100)).unwrap().is_none(),
+            "app.quit must fail closed while takeover_pending is still set"
+        );
+
+        // Brain returns to Listening -> clears takeover_pending while preserving sticky `interrupted`.
+        send_brain_event(&mut peer, ev::LABEL_UPDATED, json!({ "label": "Listening" }));
+        assert!(matches!(
+            client.pump(Duration::from_millis(100)).unwrap(),
+            Some(BrainEvent::Label(_))
+        ));
+        assert!(client.interrupted(), "sticky interrupted must stay true for runner.rs");
+
+        // Now app.quit succeeds cleanly on the same Live session!
+        send_brain_event(&mut peer, ev::APP_QUIT, json!({ "reason": "user_request" }));
+        assert!(matches!(
+            client.pump(Duration::from_millis(100)).unwrap(),
+            Some(BrainEvent::AppQuit(_))
+        ));
+
+        // After app.quit is accepted, trailing VoiceOut frames and Commands must be ignored silently.
+        let voice_frame = freefall_client_core::media::encode(
+            freefall_client_core::media::MediaKind::VoiceOut,
+            1.0,
+            1,
+            &[1, 2, 3, 4],
+        );
+        peer.send_binary(voice_frame).unwrap();
+        assert!(client.pump(Duration::from_millis(50)).unwrap().is_none());
+        assert_eq!(push_count.load(Ordering::Relaxed), 0);
+        assert_eq!(client.voice_frames_received(), 0);
+
+        send_brain_event(
+            &mut peer,
+            ev::COMMANDS,
+            json!({ "cmds": [{ "cmd_id": "c_post_quit", "line": "wait 10" }] }),
+        );
+        let _ = client.pump(Duration::from_millis(50)).unwrap();
+        let (receipts, nacks) = drain_receipts_and_nacks(&mut peer);
+        assert!(
+            receipts.is_empty() && nacks.is_empty(),
+            "post-quit commands must not run"
+        );
+
+        // A fresh start() resets brain_verified, app_quit_dispatched, and takeover_pending cleanly.
+        let mut peer_bg = peer;
+        let handle = std::thread::spawn(move || {
+            let Some(Incoming::Text(raw)) = peer_bg.recv(Duration::from_secs(2)).unwrap() else {
+                panic!("missing second session.create");
+            };
+            let env: Envelope = serde_json::from_str(&raw).unwrap();
+            let nonce = env.data["owner_nonce"].as_str().unwrap();
+            let proof = owner::proof("owner-contract-token", owner::Role::Brain, nonce);
+            send_brain_event(
+                &mut peer_bg,
+                ev::SESSION_CREATED,
+                json!({ "session": "s_quit_2", "brain": "freefall/0.2", "owner_proof": proof }),
+            );
+            peer_bg
+        });
+        client.start(Duration::from_secs(2)).unwrap();
+        let mut peer = handle.join().unwrap();
+        send_brain_event(&mut peer, ev::APP_QUIT, json!({ "reason": "user_request" }));
+        assert!(
+            matches!(
+                client.pump(Duration::from_millis(100)).unwrap(),
+                Some(BrainEvent::AppQuit(_))
+            ),
+            "fresh start() must reset app_quit_dispatched"
+        );
+    }
+
+    // 5. parity_matrix.json must register CAP-QUIT-01 as implemented on both macOS and Windows.
+    let matrix: Value = load_contract_json("parity_matrix.json");
+    let cap = matrix["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "CAP-QUIT-01")
+        .expect("parity_matrix.json missing CAP-QUIT-01");
+    assert_eq!(cap["rule"], "R-QUIT-01");
+    assert_eq!(cap["macos"]["status"], "implemented");
+    assert_eq!(cap["windows"]["status"], "implemented");
+}
+
+#[test]
+fn windows_drive_post_own_floating_window_emits_structured_reason_only_on_zero_delivery() {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    type ScriptedPostOutcome = (bool, Result<&'static str, String>);
+
+    struct ScriptedPostInput {
+        outcomes: Rc<RefCell<VecDeque<ScriptedPostOutcome>>>,
+        posted_at: Option<Instant>,
+        posted_via: Option<&'static str>,
+    }
+
+    impl freefall_client_core::backend::Input for ScriptedPostInput {
+        fn name(&self) -> &'static str {
+            "win32"
+        }
+
+        fn post(
+            &mut self,
+            _events: &[PlannedEvent],
+            _mode: Mode,
+            _target: Option<TargetBinding>,
+        ) -> Result<&'static str, String> {
+            self.posted_at = None;
+            self.posted_via = None;
+            let (mark_posted, res) = self
+                .outcomes
+                .borrow_mut()
+                .pop_front()
+                .expect("unexpected extra Input::post call");
+            if mark_posted {
+                self.posted_at = Some(Instant::now());
+                self.posted_via = Some("hid-events");
+            }
+            res
+        }
+
+        fn take_posted_at(&mut self) -> Option<Instant> {
+            self.posted_at.take()
+        }
+
+        fn take_posted_via(&mut self) -> Option<&'static str> {
+            self.posted_via.take()
+        }
+    }
+
+    let outcomes = Rc::new(RefCell::new(VecDeque::from([
+        (false, Err("off_target_window: own_floating_window".into())),
+        (false, Err("off_target_window: hit".into())),
+        (true, Err("off_target_window: own_floating_window".into())),
+    ])));
+
+    let (client_tx, mut peer) = mem_pair();
+    let (mut backends, _handles) = fakes::backends();
+    backends.input = Box::new(ScriptedPostInput {
+        outcomes: Rc::clone(&outcomes),
+        posted_at: None,
+        posted_via: None,
+    });
+    let mut cfg = ClientConfig::new("stardive-windows/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.platform = Some("windows".into());
+    cfg.confirm_risky = false;
+    let mut client = Client::new(cfg, client_tx, backends);
+
+    let peer_handle = std::thread::spawn(move || {
+        let Some(Incoming::Text(_)) = peer.recv(Duration::from_secs(2)).unwrap() else {
+            panic!("expected session.create");
+        };
+        send_brain_event(
+            &mut peer,
+            ev::SESSION_CREATED,
+            json!({ "session": "s_own_float_post", "brain": "freefall/0.2" }),
+        );
+        peer
+    });
+    client.start(Duration::from_secs(2)).unwrap();
+    let mut peer = peer_handle.join().unwrap();
+    assert!(client.capture_once().unwrap());
+    let _ = drain_text_envelopes(&mut peer);
+
+    // 1. Zero-delivery own_floating_window sentinel normalizes error to "off_target_window"
+    // and emits observed.reason = "own_floating_window" (1:1 with macOS).
+    send_brain_event(
+        &mut peer,
+        ev::COMMANDS,
+        json!({ "cmds": [{ "cmd_id": "c_own_zero", "line": "click 100 100", "frame_seq": 1, "mode": "drive" }] }),
+    );
+    client.pump(Duration::from_millis(200)).unwrap();
+    let (receipts, _) = drain_receipts_and_nacks(&mut peer);
+    assert_eq!(receipts.len(), 1);
+    let r = &receipts[0].1;
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["error"], "off_target_window");
+    assert_eq!(r["observed"]["via"], "none");
+    assert_eq!(r["observed"]["posted"], "0");
+    assert_eq!(r["observed"]["reason"], "own_floating_window");
+
+    // 2. Ordinary off_target_window refusal does NOT attach own_floating_window reason.
+    send_brain_event(
+        &mut peer,
+        ev::COMMANDS,
+        json!({ "cmds": [{ "cmd_id": "c_plain_off", "line": "click 100 100", "frame_seq": 1, "mode": "drive" }] }),
+    );
+    client.pump(Duration::from_millis(200)).unwrap();
+    let (receipts, _) = drain_receipts_and_nacks(&mut peer);
+    assert_eq!(receipts.len(), 1);
+    let r = &receipts[0].1;
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["error"], "off_target_window: hit");
+    assert_eq!(r["observed"]["via"], "none");
+    assert_eq!(r["observed"]["posted"], "0");
+    assert!(r["observed"].get("reason").is_none());
+
+    // 3. Partial delivery (at least one OS event posted before failure) must NEVER
+    // emit via="none", posted="0", or reason="own_floating_window".
+    send_brain_event(
+        &mut peer,
+        ev::COMMANDS,
+        json!({ "cmds": [{ "cmd_id": "c_own_partial", "line": "click 100 100", "frame_seq": 1, "mode": "drive" }] }),
+    );
+    client.pump(Duration::from_millis(200)).unwrap();
+    let (receipts, _) = drain_receipts_and_nacks(&mut peer);
+    assert_eq!(receipts.len(), 1);
+    let r = &receipts[0].1;
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["observed"]["via"], "hid-events");
+    assert_eq!(r["observed"]["posted"], "unknown");
+    assert!(r["observed"].get("reason").is_none());
+}
+
+#[test]
+fn windows_drive_blocking_own_window_vetoes_before_gate4_and_scopes_to_drive_pointer() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use freefall_client_core::ax_guard::AxReadOutcome;
+    use freefall_client_core::safety::ConfirmPolicy;
+
+    struct UnavailableAx {
+        review_calls: Rc<Cell<usize>>,
+    }
+
+    impl freefall_client_core::backend::Accessibility for UnavailableAx {
+        fn tree(
+            &mut self,
+            _target: TargetBinding,
+            _region: [f64; 4],
+            _frame: [u32; 2],
+        ) -> Result<Vec<freefall_client_core::privacy::AxNode>, String> {
+            Ok(vec![])
+        }
+
+        fn act(
+            &mut self,
+            _target: TargetBinding,
+            _element: &freefall_client_core::protocol::AxElement,
+            _action: &freefall_client_core::backend::AxAction,
+        ) -> Result<&'static str, String> {
+            Ok("ax-press")
+        }
+
+        fn review_point(&mut self, _x: f64, _y: f64, _target: Option<TargetBinding>) -> AxReadOutcome {
+            self.review_calls.set(self.review_calls.get() + 1);
+            // Mirrors ax_guard.rs pass_through_failure_outcome() when Island is dragged.
+            AxReadOutcome::Unavailable(-2)
+        }
+    }
+
+    struct BlockingOwnInput {
+        blocking: Rc<Cell<bool>>,
+        posted: Rc<RefCell<Vec<PlannedEvent>>>,
+        held: freefall_client_core::plan::Held,
+        allow_bg: bool,
+    }
+
+    impl freefall_client_core::backend::Input for BlockingOwnInput {
+        fn name(&self) -> &'static str {
+            "win32"
+        }
+
+        fn screen_background(&self) -> bool {
+            self.allow_bg
+        }
+
+        fn hits_blocking_own_window(&self, _events: &[PlannedEvent]) -> bool {
+            self.blocking.get()
+        }
+
+        fn post(
+            &mut self,
+            events: &[PlannedEvent],
+            mode: Mode,
+            _target: Option<TargetBinding>,
+        ) -> Result<&'static str, String> {
+            for e in events {
+                self.posted.borrow_mut().push(e.clone());
+                self.held.apply(e);
+            }
+            Ok(if mode == Mode::Background {
+                "pid-events"
+            } else {
+                "hid-events"
+            })
+        }
+
+        fn held(&self) -> Vec<String> {
+            self.held.names()
+        }
+
+        fn release_all(&mut self) -> Result<Vec<String>, String> {
+            let names = self.held.names();
+            self.held.clear();
+            Ok(names)
+        }
+    }
+
+    // Part 1: Drive mode with Gate 4 confirm_handoff enabled — blocking own window MUST veto
+    // BEFORE Gate 4 so dragged Island / Settings never triggers a false confirmation modal.
+    let review_calls = Rc::new(Cell::new(0));
+    let blocking = Rc::new(Cell::new(true));
+    let posted = Rc::new(RefCell::new(Vec::new()));
+    let (client_tx, mut peer) = mem_pair();
+    let (mut backends, _handles) = fakes::backends();
+    backends.ax = Box::new(UnavailableAx {
+        review_calls: Rc::clone(&review_calls),
+    });
+    backends.input = Box::new(BlockingOwnInput {
+        blocking: Rc::clone(&blocking),
+        posted: Rc::clone(&posted),
+        held: Default::default(),
+        allow_bg: false,
+    });
+    let mut cfg = ClientConfig::new("stardive-windows/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.platform = Some("windows".into());
+    cfg.confirm_risky = true;
+    cfg.confirm = ConfirmPolicy::Defer;
+    let mut client = Client::new(cfg, client_tx, backends);
+    let peer_handle = std::thread::spawn(move || {
+        let Some(Incoming::Text(_)) = peer.recv(Duration::from_secs(2)).unwrap() else {
+            panic!("expected session.create");
+        };
+        send_brain_event(
+            &mut peer,
+            ev::SESSION_CREATED,
+            json!({ "session": "s_pre_g4_own", "brain": "freefall/0.2" }),
+        );
+        peer
+    });
+    client.start(Duration::from_secs(2)).unwrap();
+    let mut peer = peer_handle.join().unwrap();
+    assert!(client.capture_once().unwrap());
+    let _ = drain_text_envelopes(&mut peer);
+
+    send_brain_event(
+        &mut peer,
+        ev::COMMANDS,
+        json!({
+            "cmds": [{
+                "cmd_id": "c_dragged_island_click",
+                "line": "click 200 40",
+                "frame_seq": 1,
+                "epoch": 0,
+                "sensitive_intent": true,
+                "confirm_handoff": true,
+                "mode": "drive"
+            }]
+        }),
+    );
+    client.pump(Duration::from_millis(200)).unwrap();
+    let (receipts, _) = drain_receipts_and_nacks(&mut peer);
+    assert_eq!(receipts.len(), 1);
+    let r = &receipts[0].1;
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["error"], "off_target_window");
+    assert_eq!(r["observed"]["via"], "none");
+    assert_eq!(r["observed"]["posted"], "0");
+    assert_eq!(r["observed"]["reason"], "own_floating_window");
+    assert_eq!(
+        review_calls.get(),
+        0,
+        "blocking own window must veto before Gate 4 so UIA Unavailable(-2) never raises a confirm modal"
+    );
+    assert!(posted.borrow().is_empty(), "zero OS input must be posted");
+
+    // Keyboard commands in Drive mode must NOT be rejected by hits_blocking_own_window.
+    send_brain_event(
+        &mut peer,
+        ev::COMMANDS,
+        json!({ "cmds": [{ "cmd_id": "c_drive_key", "line": "press a", "mode": "drive" }] }),
+    );
+    client.pump(Duration::from_millis(200)).unwrap();
+    let (receipts, _) = drain_receipts_and_nacks(&mut peer);
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].1["ok"], true);
+    assert!(!posted.borrow().is_empty());
+
+    // Part 2: Background mode must NOT trigger Drive own_floating_window pre-Gate-4 fence.
+    let bg_posted = Rc::new(RefCell::new(Vec::new()));
+    let (bg_tx, mut bg_peer) = mem_pair();
+    let (mut bg_backends, _bg_handles) = fakes::backends();
+    bg_backends.input = Box::new(BlockingOwnInput {
+        blocking: Rc::new(Cell::new(true)),
+        posted: Rc::clone(&bg_posted),
+        held: Default::default(),
+        allow_bg: true,
+    });
+    let tok = "bg-owner-token-0123456789abcdef";
+    let mut bg_cfg = ClientConfig::new("stardive-windows/0.1");
+    bg_cfg.mode = Mode::Background;
+    bg_cfg.platform = Some("windows".into());
+    bg_cfg.owner_token = Some(tok.into());
+    bg_cfg.confirm_risky = false;
+    let mut bg_client = Client::new(bg_cfg, bg_tx, bg_backends);
+    let bg_peer_handle = std::thread::spawn(move || {
+        let Some(Incoming::Text(raw)) = bg_peer.recv(Duration::from_secs(2)).unwrap() else {
+            panic!("expected session.create");
+        };
+        let env: Envelope = serde_json::from_str(&raw).unwrap();
+        let nonce = env.data["owner_nonce"].as_str().unwrap();
+        let proof = freefall_client_core::owner::proof(tok, freefall_client_core::owner::Role::Brain, nonce);
+        send_brain_event(
+            &mut bg_peer,
+            ev::SESSION_CREATED,
+            json!({ "session": "s_bg_own", "brain": "freefall/0.2", "owner_proof": proof }),
+        );
+        bg_peer
+    });
+    bg_client.start(Duration::from_secs(2)).unwrap();
+    let mut bg_peer = bg_peer_handle.join().unwrap();
+    assert!(bg_client.capture_once().unwrap());
+    let _ = drain_text_envelopes(&mut bg_peer);
+
+    send_brain_event(
+        &mut bg_peer,
+        ev::COMMANDS,
+        json!({ "cmds": [{ "cmd_id": "c_bg_click", "line": "click 200 40", "frame_seq": 1, "mode": "background" }] }),
+    );
+    bg_client.pump(Duration::from_millis(200)).unwrap();
+    let (receipts, _) = drain_receipts_and_nacks(&mut bg_peer);
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].1["ok"], true);
+    assert!(!bg_posted.borrow().is_empty());
 }
