@@ -1563,7 +1563,26 @@ class _LiveContext(ContextManager):
         # worker also orders a final close behind any cancelled submission.
         return asyncio.get_running_loop().run_in_executor(self.disk_worker, copy_context().run, job)
 
-    async def persist(self, rev: int, step: int | None, write: Callable[[], int | None]) -> None:
+    async def _yield_to_input(self, rev: int, from_idle: bool) -> None:
+        """Yield once for controls. On wakeup only, give a growing burst one audio packet of headroom."""
+        pending = self.writes.qsize() if from_idle else 0
+        deadline = time.monotonic() + 0.020 if pending else 0.0
+        while True:
+            await asyncio.sleep(0)
+            if not pending or rev != self._rev or time.monotonic() >= deadline:
+                return
+            current = self.writes.qsize()
+            if current <= pending:
+                return
+            pending = current
+
+    async def persist(
+        self,
+        rev: int,
+        step: int | None,
+        write: Callable[[], int | None],
+        from_idle: bool = False,
+    ) -> None:
         if rev != self._rev:
             if step is not None:
                 self._pending.pop(step, None)
@@ -1602,8 +1621,9 @@ class _LiveContext(ContextManager):
             if raw_fn != target_store.purge_scope:
                 # Notes and checkpoints share the same worker as frames. Give ready
                 # controls a turn before each disk write, without delaying a purge.
-                # The check under the store lock still covers a later revocation.
-                await asyncio.sleep(0)
+                # Keep the first disk handoff out of a pending input burst. The
+                # remaining backlog never waits for another quiet period.
+                await self._yield_to_input(rev, from_idle)
                 if rev != self._rev:
                     return
             result = await self.submit_disk(persist_one)
@@ -3098,6 +3118,7 @@ class QwenDirectLiveAgent:
         pool = self.context.disk_worker = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="stardive-memory", initializer=configure_disk_worker
         )
+        from_idle = True
         try:
             while True:
                 item = await self._write_queue.get()
@@ -3107,7 +3128,7 @@ class QwenDirectLiveAgent:
                     _, _, write_fn = item
                     fn = getattr(write_fn, "func", None)
                     is_purge = fn == self.context.store.purge_scope or getattr(fn, "__name__", "") == "purge_scope"
-                    await self.context.persist(*item)
+                    await self.context.persist(*item, from_idle)
                     if is_purge and item[0] == self.context._rev:
                         if self._managed_disk_db and getattr(self.s, "owner", False):
                             await self.context.submit_disk(
@@ -3139,6 +3160,7 @@ class QwenDirectLiveAgent:
                         session_log(f"fastbrain history store write failed: {type(exc).__name__}")
                 finally:
                     self._write_queue.task_done()
+                    from_idle = self._write_queue.empty()
             while self.context._purge_on_exit_prefix is not None:
                 pending_prefix = self.context._purge_on_exit_prefix
                 self.context._purge_on_exit_prefix = None

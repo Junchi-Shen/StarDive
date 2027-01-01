@@ -947,3 +947,75 @@ def test_checkpoint_serialization_is_off_loop_and_bound_to_enqueue_time(tmp_path
             await agent.close()
 
     asyncio.run(run())
+
+
+def test_first_disk_handoff_yields_while_real_input_is_still_being_enqueued(tmp_path, monkeypatch):
+    """Use actual loop turns and enqueue order, without depending on machine speed."""
+    from freefall.live import qwen_direct as live
+
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "X" * 32)
+
+    async def run():
+        holder: list[Session | None] = [None]
+        s = holder[0] = Session(Config(stt="none", provider="fake:scripted", data_dir=str(tmp_path)), _FakeWS(holder))
+        s.owner = True
+        s.set_memory("", enabled=True)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter([]), idle_disconnect_s=None)
+        await agent.start()
+        try:
+            ctx = agent.context
+            await ctx.writes.join()
+            assert ctx.store.path != ":memory:"
+            pending = []
+            original = ctx.submit_disk
+
+            def submit(job):
+                pending.append(ctx.writes.qsize())
+                return original(job)
+
+            monkeypatch.setattr(ctx, "submit_disk", submit)
+            with monkeypatch.context() as patch:
+                patch.setattr(live, "time", SimpleNamespace(monotonic=lambda: 1.0))
+                for index in range(5):
+                    ctx.queue_note(f"ordered {index}")
+                    if index > 0:
+                        await asyncio.sleep(0)
+                async with asyncio.timeout(3):
+                    await ctx.writes.join()
+            assert pending == [4, 3, 2, 1, 0]
+            lines = ctx.store.read_file(ctx._prefix + "vfs/notes.md").splitlines()
+            assert [s.split("ordered ")[-1] for s in lines] == list("01234")
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("from_idle", "revoke", "ticks"), [(True, False, 3), (True, True, 1), (False, False, 1)])
+def test_an_input_burst_cannot_starve_disk_or_ignore_revocation(monkeypatch, from_idle, revoke, ticks):
+    from freefall.live import qwen_direct as live
+
+    async def run():
+        count = 0
+        waiting = asyncio.Queue()
+        waiting.put_nowait(1)
+        ctx = SimpleNamespace(writes=waiting, _rev=1)
+        yield_once = asyncio.sleep
+
+        async def growing(seconds):
+            nonlocal count
+            assert seconds == 0
+            count += 1
+            assert count <= 3
+            waiting.put_nowait(count)
+            if revoke:
+                ctx._rev += 1
+            await yield_once(0)
+
+        monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: count * 0.008))
+        monkeypatch.setattr(live, "asyncio", SimpleNamespace(sleep=growing))
+        await live._LiveContext._yield_to_input(ctx, 1, from_idle)
+        assert count == ticks
+        assert waiting.qsize() == ticks + 1
+
+    asyncio.run(run())
