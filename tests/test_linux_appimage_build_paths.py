@@ -18,6 +18,10 @@ PACKAGING = Path(__file__).resolve().parents[1] / "clients/linux/packaging"
 def stage_build(root, client_contents):
     packaging = root / "clients/linux/packaging"
     shutil.copytree(PACKAGING, packaging)
+    # Use the real read-only benchmark entry point. It resolves its own checkout.
+    check = root / "scripts/ci/benchmark_gate.py"
+    check.parent.mkdir(parents=True)
+    check.symlink_to(PACKAGING.parents[2] / "scripts/ci/benchmark_gate.py")
     for path in ("LICENSE", "NOTICE.md", "LICENSES/Freefall-MIT.txt"):
         (root / path).parent.mkdir(parents=True, exist_ok=True)
         (root / path).write_text("fixture", encoding="utf-8")
