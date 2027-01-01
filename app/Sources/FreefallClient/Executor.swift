@@ -541,7 +541,7 @@ public final class Executor {
     }
 
     // Quit targets the application. A focused child may be absent or replaced
-    // during navigation. Check the focused window and attached sheets instead.
+    // during navigation. Check the focused window and attached dialog/sheet modals instead.
     var quitWindow: (pid_t) -> QuitWindow = { pid in
         let deadline = DispatchTime.now().uptimeNanoseconds + 50_000_000
         let app = AXNode.application(pid: pid)
@@ -551,21 +551,31 @@ public final class Executor {
                                       beforeRead: { LocalAXGuard.prepare(window, until: deadline) })
         guard let role = attrs.string(kAXRoleAttribute), let subrole = attrs.string(kAXSubroleAttribute)
         else { return .unavailable }
-        guard role == kAXWindowRole, subrole == kAXStandardWindowSubrole,
-              attrs.values[kAXModalAttribute] as? Bool != true else { return .blocked }
+        let isModal = (attrs.values[kAXModalAttribute] as? Bool) == true
+        if ElementContext.isDialog(role: role, subrole: subrole) || isModal {
+            return .blocked
+        }
+        guard role == kAXWindowRole, subrole == kAXStandardWindowSubrole else { return .unavailable }
         guard let children = attrs.values[kAXChildrenAttribute] as? [AXUIElement] else { return .unavailable }
         for child in children {
             let node = AXNode(child)
-            let info = node.attributes([kAXRoleAttribute, kAXSubroleAttribute],
+            let info = node.attributes([kAXRoleAttribute, kAXSubroleAttribute, kAXModalAttribute],
                                        beforeRead: { LocalAXGuard.prepare(node, until: deadline) })
-            guard let role = info.string(kAXRoleAttribute) else { return .unavailable }
-            if ElementContext.layer(role: role, subrole: info.string(kAXSubroleAttribute) ?? "") != nil {
+            guard let childRole = info.string(kAXRoleAttribute) else { return .unavailable }
+            let childSubrole = info.string(kAXSubroleAttribute) ?? ""
+            let childModal = (info.values[kAXModalAttribute] as? Bool) == true
+            if ElementContext.isDialog(role: childRole, subrole: childSubrole) || childModal {
                 return .blocked
             }
         }
         guard DispatchTime.now().uptimeNanoseconds < deadline else { return .unavailable }
         return .standard(.init(pid: pid, element: window.element))
     }
+
+    /// Release debounce before confirming a post-quit modal (`dialog_shown`), so transient
+    /// layers dismissed asynchronously on Cmd keyUp (e.g. Chrome "Hold ⌘Q to Quit" HUD)
+    /// are never misclassified as confirmation dialogs.
+    var quitModalDebounce: TimeInterval = 0.16
 
     // A single foreground gesture. The first three events leave only Command
     // down. On every early return release it to the original process.
@@ -610,16 +620,51 @@ public final class Executor {
     }
 
     private func quitReceipt(_ target: ProcessIdentity, postedAt: Double, since start: Int,
-                             planned: [OSEvent]) -> ExecOutcome {
+                             planned: [OSEvent], secondTap: String? = nil) -> ExecOutcome {
+        // Only detect a newly opened quit confirmation modal/sheet when the gesture
+        // began on a standard window (`postQuitGesture` saw `.standard` before tap 1).
+        // Never misclassify a pre-existing modal (`initial_dialog`), unreadable initial
+        // window, window switch (`window_changed`), cancellation/veto, focus shift,
+        // or Background quit.
+        let allowDialogDetect = secondTap == "dialog"
+            || secondTap == "posted"
+            || secondTap == "expired"
+            || secondTap == "window_unavailable"
+        let debounce = min(quitModalDebounce, quitSettleTimeout)
+        let confirmPollInterval: TimeInterval = 0.08
+        let requiredPostReleaseHits = secondTap == "dialog" ? 1 : 2
+        var modalHits = 0
+        var nextModalCheckAt = clock.now() + debounce
         let deadline = clock.now() + quitSettleTimeout
         repeat {
             if hasExited(target) {
                 return ExecOutcome(ok: true, via: "pid-events", postedAt: postedAt,
                                    observed: ["quit": "exited"], planned: planned)
             }
+            if allowDialogDetect, clock.now() >= nextModalCheckAt {
+                nextModalCheckAt = clock.now() + confirmPollInterval
+                // Re-verify `.blocked` after Cmd release debounce (and require two
+                // consecutive post-release hits when tap 1 did not already see a dialog)
+                // so transient HUDs or async exit transitions never falsely report `dialog_shown`.
+                if !cancelled, targetAlive(target), frontmostPID() == target.pid,
+                   quitWindow(target.pid) == .blocked {
+                    if hasExited(target) {
+                        return ExecOutcome(ok: true, via: "pid-events", postedAt: postedAt,
+                                           observed: ["quit": "exited"], planned: planned)
+                    }
+                    modalHits += 1
+                    if modalHits >= requiredPostReleaseHits {
+                        return ExecOutcome(ok: true, via: "pid-events", postedAt: postedAt,
+                                           observed: ["quit": "dialog_shown"],
+                                           planned: planned)
+                    }
+                } else {
+                    modalHits = 0
+                }
+            }
         } while clock.now() < deadline && waitCancelable(ms: 40)
-        // An application can be waiting for confirmation or unsaved work.
-        // Report a delivered, unresolved effect. Never replay or force quit.
+        // An application can be waiting for confirmation or unsaved work without
+        // exposing a recognizable AX modal/sheet. Report delivered, unresolved effect.
         return ExecOutcome(ok: false, error: "effect_unknown", via: "pid-events", postedAt: postedAt,
                            observed: ["posted": String(postedCount - start), "quit": "unverified"], planned: planned)
     }
@@ -1145,9 +1190,11 @@ public final class Executor {
             }
             if let quitTarget {
                 let count = postedCount - sentBefore
-                let result = quitReceipt(quitTarget, postedAt: t, since: sentBefore, planned: planned)
+                let result = quitReceipt(quitTarget, postedAt: t, since: sentBefore, planned: planned,
+                                         secondTap: secondTap)
                 if let secondTap {
-                    ClientLogs.log(.input, "quit gesture second=\(secondTap) posted=\(count) exited=\(result.ok)")
+                    let quitState = result.observed["quit"] ?? "unknown"
+                    ClientLogs.log(.input, "quit gesture second=\(secondTap) posted=\(count) quit=\(quitState)")
                 }
                 return result
             }
@@ -1641,15 +1688,31 @@ public final class Executor {
     }
 
     /// Structural app identity of a background target process (bundle ID + display name, never field contents).
-    private func backgroundTargetMetadata(for pid: pid_t) -> [String: String] {
+    /// Attributes nested Electron/Chromium helper processes to their enclosing host `.app`, matching `client.state`.
+    func backgroundTargetMetadata(for pid: pid_t) -> [String: String] {
         guard let running = NSRunningApplication(processIdentifier: pid) else { return [:] }
+        return Self.resolvedBackgroundMetadata(
+            appName: running.localizedName,
+            bundleID: running.bundleIdentifier,
+            bundleURL: running.bundleURL
+        )
+    }
+
+    static func resolvedBackgroundMetadata(
+        appName: String?,
+        bundleID: String?,
+        bundleURL: URL?,
+        hostLookup: (URL) -> (name: String?, bundleID: String?)? = Apps.defaultHostAppIdentity
+    ) -> [String: String] {
+        let identity = Apps.resolvedAppIdentity(
+            appName: appName,
+            bundleID: bundleID,
+            bundleURL: bundleURL,
+            hostLookup: hostLookup
+        )
         var meta: [String: String] = [:]
-        if let bundle = running.bundleIdentifier, !bundle.isEmpty {
-            meta["target_bundle"] = bundle
-        }
-        if let name = running.localizedName, !name.isEmpty {
-            meta["target_app"] = name
-        }
+        if let bundle = identity.bundleID { meta["target_bundle"] = bundle }
+        if let name = identity.name { meta["target_app"] = name }
         return meta
     }
 
@@ -2162,20 +2225,65 @@ public final class Executor {
     /// The running process for an app bundle path. Replaceable in tests.
     public var runningPID: (String) -> pid_t? = { path in
         let url = URL(fileURLWithPath: path).standardizedFileURL
-        return NSWorkspace.shared.runningApplications.first { $0.bundleURL?.standardizedFileURL == url }?.processIdentifier
+        let running = NSWorkspace.shared.runningApplications
+        if let exact = running.first(where: { $0.bundleURL?.standardizedFileURL == url }) {
+            return exact.processIdentifier
+        }
+        let canonical = canonicalBundlePath(path)
+        return running.first {
+            $0.bundleURL.map { canonicalBundlePath($0.path) } == canonical
+        }?.processIdentifier
     }
 
     var processIdentity: (pid_t) -> ProcessIdentity? = ProcessIdentity.of
+    /// Kernel parent PID lookup for verifying Electron/Chromium helper process lineage. Replaceable in tests.
+    var parentPID: (pid_t) -> pid_t? = ProcessIdentity.parentPID
+    /// Bundle URL lookup for a running PID (for Electron helper host-app attribution). Replaceable in tests.
+    var bundleURLForPID: (pid_t) -> URL? = { NSRunningApplication(processIdentifier: $0)?.bundleURL }
     private var openedLive: (path: String, instance: ProcessIdentity?)?
+
+    private static func canonicalBundlePath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    private func isDescendant(_ pid: pid_t, of ancestorPID: pid_t, maxDepth: Int = 4) -> Bool {
+        var cursor = pid
+        for _ in 0..<maxDepth {
+            guard let ppid = parentPID(cursor), ppid > 1, ppid != cursor else { return false }
+            if ppid == ancestorPID { return true }
+            cursor = ppid
+        }
+        return false
+    }
 
     private func matchesLiveOpen(_ pid: pid_t, commandID: String?) -> Bool {
         guard commandID != nil, let opened = stateLock.withLock({ openedLive }) else { return true }
-        guard runningPID(opened.path) == pid, let current = processIdentity(pid) else { return false }
-        // A cold launch may first appear on the command following open.
+        guard let hostPID = runningPID(opened.path) else { return false }
+        if hostPID == pid {
+            guard let current = processIdentity(pid) else { return false }
+            // A cold launch may first appear on the command following open.
+            return stateLock.withLock {
+                guard openedLive?.path == opened.path else { return false }
+                if openedLive?.instance == nil { openedLive?.instance = current }
+                return openedLive?.instance == current
+            }
+        }
+        // Electron/Chromium helper windows (e.g. `Lark Helper.app` inside
+        // `/Applications/Lark.app/Contents/Frameworks/...`) run under a child PID
+        // whose bundle lives inside the opened host `.app/Contents/<helper-subdir>/...`.
+        // Verify enclosing host bundle path, bounded PPID lineage, and host process identity.
+        guard let helperURL = bundleURLForPID(pid),
+              let hostURL = Apps.enclosingHostAppURL(for: helperURL),
+              Self.canonicalBundlePath(hostURL.path) == Self.canonicalBundlePath(opened.path),
+              isDescendant(pid, of: hostPID),
+              let hostCurrent = processIdentity(hostPID),
+              processIdentity(pid) != nil else {
+            return false
+        }
         return stateLock.withLock {
             guard openedLive?.path == opened.path else { return false }
-            if openedLive?.instance == nil { openedLive?.instance = current }
-            return openedLive?.instance == current
+            if openedLive?.instance == nil { openedLive?.instance = hostCurrent }
+            return openedLive?.instance == hostCurrent
         }
     }
 
