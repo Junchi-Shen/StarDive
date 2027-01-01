@@ -422,6 +422,8 @@ bench-check: bench-smoke venv
 		tests/test_queue_and_write_races.py::test_an_input_burst_cannot_starve_disk_or_ignore_revocation \
 		tests/test_fastbrain_full_duplex_e2e.py::test_verified_long_prompt_survives_pause_and_correction \
 		tests/test_fastbrain_full_duplex_e2e.py::test_unverified_speech_still_stops_at_the_strict_buffer_limit \
+		tests/test_fastbrain_longhorizon_convergence.py::test_completed_short_command_not_cancelled_by_short_noise_during_final_verify \
+		tests/test_fastbrain_audio_gate.py::test_24khz_backlog_rejects_the_first_packet_over_half_a_second \
 		tests/test_live_confirmation_clock.py \
 		tests/test_fastbrain_voice_dial_perf.py::test_discarded_confirmation_does_not_block_next_command \
 		tests/test_fastbrain_voice_dial_perf.py::test_verified_short_approval_resumes_without_uploading_reply \
