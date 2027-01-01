@@ -97,7 +97,7 @@ C 组只用于诊断，不能进产品，也不能算作成绩。
 
 仓库里目前有 2048、5 个 OSWorld 风格的任务和 10 个模拟飞书用例。没有找到斗地主、记忆小游戏、真实约会议和发邮件的用例，它们可能在内部。
 
-**注意：多数现有评测不经过用户实际使用的链路。** `eval`、`advanced-eval`、`chrome-eval` 和 `osworld-bench` 使用 `StarDiveRuntime` 与基础 `ContextManager`；产品使用 `QwenDirectLiveAgent` 与 `_LiveContext`。只有 2048 走后者，而它使用单独的提示词和上下文参数。因此，只改 `qwen_direct.py` 里的记忆，前几项评测的分数不会变化，**“没有下降”可能只是没有测到**。
+**注意：多数现有评测不经过用户实际使用的链路。** `eval`、`advanced-eval`、`chrome-eval` 和 `osworld-bench` 使用 `StarDiveRuntime` 与基础 `ContextManager`；产品使用 `QwenDirectLiveAgent` 与 `_LiveContext`。2048 走后者，但使用单独的提示词和上下文参数，而且棋盘始终可见，不考验记忆。`bench live` 也通过真实会话启动，但只测一个简单的打开操作，主要看速度。模拟飞书用例每条最多 6 步、只有一段用户语音、每次新建记忆，所以测不到长任务、纠正接续和跨会话记忆。因此，只改 `qwen_direct.py` 里的记忆，前几项评测的分数不会变化，**“没有下降”可能只是没有测到**。
 
 建议：
 
