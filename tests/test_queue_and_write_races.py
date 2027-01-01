@@ -831,3 +831,114 @@ def test_unscoped_notes_do_not_build_a_second_task_history():
             ctx.store.close()
 
     asyncio.run(run())
+
+
+def test_live_disk_writer_completes_while_shared_executor_is_busy(tmp_path, monkeypatch):
+    """A busy general worker must not strand memory, its callbacks or shutdown."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import ContextVar
+
+    from freefall.stardive.vision import scale_frame
+
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "X" * 32)
+    marker = ContextVar("test_writer_context", default=None)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        holder: list[Session | None] = [None]
+        s = holder[0] = Session(Config(stt="none", provider="fake:scripted", data_dir=str(tmp_path)), _FakeWS(holder))
+        s.owner = True
+        s.set_memory("", enabled=True)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter([]), idle_disconnect_s=None)
+        marker.set("writer")
+        await agent.start()
+        ctx = agent.context
+        assert ctx.store.path != ":memory:"
+        await ctx.writes.join()
+        entered = asyncio.Event()
+        release = threading.Event()
+        seen = []
+        worker = threading.get_ident()
+
+        def occupy_shared_worker():
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(10)
+
+        def remember(label):
+            def write():
+                seen.append((label, threading.get_ident(), marker.get()))
+
+            return write
+
+        occupied = loop.run_in_executor(None, occupy_shared_worker)
+        try:
+            async with asyncio.timeout(3):
+                await entered.wait()
+                ctx._enqueue_write(None, remember("before"))
+                ctx.queue_goal("local task", "active")
+                frame = scale_frame(_jpeg(320, 200), frame_ts=1.0, seq=1, tier="cruise")
+                turn = ctx.start_turn(user_text="local request", frame=frame)
+                ctx.queue_turn(turn, "click 100 100", "click->ok")
+                ctx.queue_note("local note")
+                ctx._enqueue_write(None, remember("after"))
+                await ctx.writes.join()
+                assert not occupied.done()
+                assert [r[0] for r in seen] == ["before", "after"]
+                assert len({r[1] for r in seen}) == 1 and seen[0][1] != worker
+                assert all(r[2] == "writer" for r in seen)
+                assert agent.stats["write_failures"] == 0
+                assert ctx.store.table_counts()["history_items"] == 1
+                assert "local note" in ctx.store.read_file(ctx._prefix + "vfs/notes.md")
+                await agent.close()
+                assert agent._write_worker.done() and not occupied.done()
+        finally:
+            release.set()
+            await occupied
+            if not agent._write_worker.done():
+                await agent.close()
+
+    asyncio.run(run())
+
+
+def test_checkpoint_serialization_is_off_loop_and_bound_to_enqueue_time(tmp_path, monkeypatch):
+    """Capture the original state even if more input arrives before the writer runs."""
+    from freefall.stardive import context as memory
+
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "X" * 32)
+
+    async def run():
+        holder: list[Session | None] = [None]
+        s = holder[0] = Session(Config(stt="none", provider="fake:scripted", data_dir=str(tmp_path)), _FakeWS(holder))
+        s.owner = True
+        s.set_memory("", enabled=True)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter([]), idle_disconnect_s=None)
+        await agent.start()
+        ctx = agent.context
+        try:
+            await ctx.writes.join()
+            loop_thread = threading.get_ident()
+            ctx.record_user_intent("review", step_id=1, persist=False)
+            ctx._live_actions.append("before")
+            expected = ctx.checkpoint_payload()
+            encode = memory.json.dumps
+            calls = []
+
+            def record(payload, *args, **kwargs):
+                if isinstance(payload, dict) and "steering_notes" in payload and "step_counter" in payload:
+                    calls.append(threading.get_ident())
+                return encode(payload, *args, **kwargs)
+
+            monkeypatch.setattr(memory.json, "dumps", record)
+            ctx._queue_checkpoint()
+            assert not calls
+            ctx._live_actions.append("after")
+            ctx.record_user_intent("revised", step_id=2, persist=False)
+            async with asyncio.timeout(3):
+                await ctx.writes.join()
+            assert len(calls) == 1 and calls[0] != loop_thread
+            assert ctx.store.read_file(ctx._prefix + memory.CHECKPOINT_VFS_PATH) == expected
+        finally:
+            await agent.close()
+
+    asyncio.run(run())

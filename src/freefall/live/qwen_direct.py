@@ -20,6 +20,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, suppress
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -81,7 +82,6 @@ from ..stardive.action_barrier import (
 )
 from ..stardive.arbiter import matches_option
 from freefall.stardive.context import (
-    CHECKPOINT_VFS_PATH,
     DEFAULT_SYSTEM_PROMPT,
     DIALOGUE_VFS_PATH,
     ColdMemoryStore,
@@ -951,6 +951,7 @@ class _LiveContext(ContextManager):
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
+        self.disk_worker: ThreadPoolExecutor | None = None
         self.writes: asyncio.Queue[tuple[int, int | None, Callable[[], int | None]] | None] = asyncio.Queue()
         self._pending: dict[int, ScaledFrame] = {}
         self._voice_goal = ""
@@ -1298,16 +1299,9 @@ class _LiveContext(ContextManager):
     def _queue_checkpoint(self, *, generation: int | None = None) -> None:
         if not self._stable_scope or self.store.path == ":memory:" or not self._can_write_store(generation):
             return
-        payload = self.checkpoint_payload()
         self._enqueue_write(
             None,
-            partial(
-                self.store.write_file,
-                self._prefix + CHECKPOINT_VFS_PATH,
-                payload,
-                redact=False,
-                scope=self._prefix,
-            ),
+            partial(self.store.write_checkpoint, self._prefix, self.checkpoint_snapshot()),
             generation=generation,
         )
 
@@ -1563,6 +1557,11 @@ class _LiveContext(ContextManager):
         except sqlite3.Error:
             return None
 
+    def submit_disk(self, job: Callable[[], Any]) -> asyncio.Future:
+        # Keep the context propagation of asyncio.to_thread. The single
+        # worker also orders a final close behind any cancelled submission.
+        return asyncio.get_running_loop().run_in_executor(self.disk_worker, copy_context().run, job)
+
     async def persist(self, rev: int, step: int | None, write: Callable[[], int | None]) -> None:
         if rev != self._rev:
             if step is not None:
@@ -1574,7 +1573,7 @@ class _LiveContext(ContextManager):
             if self.store.path == ":memory:":
                 write()
                 return
-            await asyncio.to_thread(write)
+            await self.submit_disk(write)
             return
         raw_fn = write.func if isinstance(write, partial) else write
         owner = getattr(raw_fn, "__self__", None)
@@ -1584,7 +1583,7 @@ class _LiveContext(ContextManager):
                 if target_store.path == ":memory:":
                     target_store.close()
                 else:
-                    await asyncio.to_thread(target_store.close)
+                    await self.submit_disk(target_store.close)
             except Exception:
                 pass
             return
@@ -1606,7 +1605,7 @@ class _LiveContext(ContextManager):
                 await asyncio.sleep(0)
                 if rev != self._rev:
                     return
-            result = await asyncio.to_thread(persist_one)
+            result = await self.submit_disk(persist_one)
             if step is not None and result is not None and rev == self._rev:
                 self._record_archive_id(step, result)
         finally:
@@ -3092,6 +3091,10 @@ class QwenDirectLiveAgent:
 
     async def _drain_writes(self) -> None:
         """One store operation in flight per session, including during shutdown."""
+        # The default executor also serves unrelated reads and slow provider
+        # work. Reserve a serial lane for this session. No thread is started
+        # for an in-memory store unless it is later upgraded to disk.
+        pool = self.context.disk_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stardive-memory")
         try:
             while True:
                 item = await self._write_queue.get()
@@ -3104,7 +3107,9 @@ class QwenDirectLiveAgent:
                     await self.context.persist(*item)
                     if is_purge and item[0] == self.context._rev:
                         if self._managed_disk_db and getattr(self.s, "owner", False):
-                            await asyncio.to_thread(clear_legacy_store, Path(self.context.store.path).parent)
+                            await self.context.submit_disk(
+                                partial(clear_legacy_store, Path(self.context.store.path).parent)
+                            )
                         if item[0] == self.context._rev:
                             self.context._purge_on_exit_prefix = None
                             self.s._pending_fastbrain_purge = False
@@ -3138,30 +3143,39 @@ class QwenDirectLiveAgent:
                     if self.context.store.path == ":memory:":
                         self.context.store.purge_scope(pending_prefix, vacuum=False)
                     else:
-                        await asyncio.to_thread(self.context.store.purge_scope, pending_prefix, vacuum=False)
+                        await self.context.submit_disk(
+                            partial(self.context.store.purge_scope, pending_prefix, vacuum=False)
+                        )
                     self.s._pending_fastbrain_purge = False
                 except Exception as exc:
                     self.stats["last_error"] = f"purge_err:{type(exc).__name__}"
                     self.s._pending_fastbrain_purge = True
                     break
         finally:
-            self._writer_closing_store = True
-            self.context._fail_pending_vfs_futures("memory_disabled")
-            store = self.context.store
-            if store.path == ":memory:":
-                store.close()
-            else:
-                # SQLite close can wait for the writer lock or checkpoint the WAL.
-                # The session tracks this task until the connection is really closed.
-                closing = asyncio.get_running_loop().run_in_executor(None, store.close)
-                try:
-                    await asyncio.shield(closing)
-                except asyncio.CancelledError:
-                    while not closing.done():
-                        with suppress(asyncio.CancelledError):
-                            await asyncio.wait([closing])
-                    closing.result()
-                    raise
+            try:
+                await self._close_writer_store()
+            finally:
+                self.context.disk_worker = None
+                pool.shutdown(wait=False)
+
+    async def _close_writer_store(self) -> None:
+        self._writer_closing_store = True
+        self.context._fail_pending_vfs_futures("memory_disabled")
+        store = self.context.store
+        if store.path == ":memory:":
+            store.close()
+        else:
+            # SQLite close can wait for the writer lock or checkpoint the WAL.
+            # The session tracks this task until the connection is really closed.
+            closing = self.context.submit_disk(store.close)
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                while not closing.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.wait([closing])
+                closing.result()
+                raise
 
     def spoken(self, text: str) -> None:
         return None
