@@ -665,6 +665,33 @@ struct ClientContractTests {
 
     // MARK: - Tests
 
+    @Test("The final screen receipt must match the same post-input image")
+    func postInputFrameReceiptContract() throws {
+        struct Cases: Decodable {
+            struct Row: Decodable {
+                let id: String
+                let age_ms: Int
+                let meta_ms: Int?
+                let captured_ms: Int?
+                let invalidate: String?
+                let ready: Bool
+            }
+            let schema: Int
+            let grace_ms: Int
+            let posted_ms: Int
+            let cases: [Row]
+        }
+        let file: Cases = try Self.load("post_input_frame_cases.json")
+        #expect(file.schema == 1 && file.grace_ms == 50)
+        #expect(file.cases.count == 13 && Set(file.cases.map(\.id)).count == 13)
+        for row in file.cases {
+            let timely = row.meta_ms.map { row.age_ms <= $0 && $0 <= file.grace_ms } ?? false
+            let afterInput = row.captured_ms.map { $0 >= file.posted_ms } ?? false
+            let sameFrame = row.invalidate == nil && row.age_ms < file.grace_ms
+            #expect(row.ready == (timely && afterInput && sameFrame))
+        }
+    }
+
     @Test("The shared Live reply contract never permits a late or replaced prompt to dispatch")
     func liveConfirmationOrderingContract() throws {
         struct Cases: Decodable {

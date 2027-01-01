@@ -498,6 +498,26 @@
       }
     },
     {
+      "id": "CAP-VISION-02",
+      "area": "protocol",
+      "rule": "R-TIME-12",
+      "summary": "Both clients can send a frame and metadata separately. The shared brain finishes only the exact pending post-input JPEG within its original metadata allowance.",
+      "brain": {
+        "code": ["src/freefall/brain/loop.py", "src/freefall/capture/ring.py", "src/freefall/server/session.py"],
+        "tests": ["tests/test_post_input_frames.py", "tests/test_settle_race.py", "protocol/client-contract/post_input_frame_cases.json"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallClient/Capture.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift", "tests/test_post_input_frames.py"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/core/src/session.rs", "clients/windows/src/win/capture.rs"],
+        "tests": ["clients/core/tests/client_contract.rs", "clients/core/tests/brain_e2e.rs", "tests/test_post_input_frames.py"]
+      }
+    },
+    {
       "id": "CAP-QUIT-01",
       "area": "ux",
       "rule": "R-QUIT-01",

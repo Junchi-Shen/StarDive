@@ -158,6 +158,8 @@ def test_non_triggering_paths_pass_without_declarations(guard, tmp_path, files):
         "src/freefall/safety/gate.py",
         "src/freefall/server/dispatch.py",
         "src/freefall/server/action_approval.py",
+        "src/freefall/brain/loop.py",
+        "src/freefall/capture/ring.py",
         "src/freefall/server/session.py",
         "src/freefall/server/windows_memory.py",
         "src/freefall/server/__init__.py",
