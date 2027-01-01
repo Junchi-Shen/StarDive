@@ -420,6 +420,12 @@ bench-check: bench-smoke venv
 		tests/test_queue_and_write_races.py::test_checkpoint_serialization_is_off_loop_and_bound_to_enqueue_time \
 		tests/test_queue_and_write_races.py::test_first_disk_handoff_yields_while_real_input_is_still_being_enqueued \
 		tests/test_queue_and_write_races.py::test_an_input_burst_cannot_starve_disk_or_ignore_revocation \
+		tests/test_fastbrain_full_duplex_e2e.py::test_verified_long_prompt_survives_pause_and_correction \
+		tests/test_fastbrain_full_duplex_e2e.py::test_unverified_speech_still_stops_at_the_strict_buffer_limit \
+		tests/test_live_confirmation_clock.py \
+		tests/test_fastbrain_voice_dial_perf.py::test_discarded_confirmation_does_not_block_next_command \
+		tests/test_fastbrain_voice_dial_perf.py::test_verified_short_approval_resumes_without_uploading_reply \
+		tests/test_agent_trace.py::test_duplex_emits_sanitized_stderr_traces_for_speaker_rejected_and_live_4400 \
 		tests/test_benchmark_controls.py tests/test_benchmark_release.py tests/test_benchmark_displays.py
 	@$(PY) scripts/bench_regressions.py $(if $(SPEECH_CONTROLS),--speech-controls "$(SPEECH_CONTROLS)") \
 		$(if $(SEMANTIC_INDEX),--semantic-index "$$SEMANTIC_INDEX")

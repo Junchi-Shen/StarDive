@@ -2943,3 +2943,29 @@ fn windows_drive_blocking_own_window_vetoes_before_gate4_and_scopes_to_drive_poi
     assert_eq!(receipts[0].1["ok"], true);
     assert!(!bg_posted.borrow().is_empty());
 }
+
+#[test]
+fn live_confirmation_ordering_contract() {
+    let file: Value = load_contract_json("live_confirmation_cases.json");
+    assert_eq!(file["schema"], 1);
+    assert_eq!(file["onset_packets"], 5);
+    let cases = file["cases"].as_array().expect("reply cases");
+    let mut ids = BTreeSet::new();
+    for row in cases {
+        assert!(ids.insert(row["id"].as_str().expect("case id")));
+        let same_question = row["initial_prompt"] == true && row["new_prompt_after"].is_null();
+        assert_eq!(
+            row["clicks"],
+            if same_question && row["reply"] == "确认" {
+                1
+            } else {
+                0
+            }
+        );
+        assert_eq!(row["pending"], !same_question);
+    }
+    assert_eq!(ids.len(), 7);
+    assert_eq!(file["upload"]["close_code"], 4400);
+    assert_eq!(file["upload"]["diagnostics"], 1);
+    assert_eq!(file["upload"]["allow_raw_reason"], false);
+}

@@ -665,6 +665,39 @@ struct ClientContractTests {
 
     // MARK: - Tests
 
+    @Test("The shared Live reply contract never permits a late or replaced prompt to dispatch")
+    func liveConfirmationOrderingContract() throws {
+        struct Cases: Decodable {
+            struct Entry: Decodable {
+                let id: String
+                let initial_prompt: Bool
+                let reply: String
+                let new_prompt_after: Int?
+                let clicks: Int
+                let pending: Bool
+            }
+            struct Upload: Decodable {
+                let close_code: Int
+                let diagnostics: Int
+                let allow_raw_reason: Bool
+            }
+            let schema: Int
+            let onset_packets: Int
+            let cases: [Entry]
+            let upload: Upload
+        }
+        let file: Cases = try Self.load("live_confirmation_cases.json")
+        #expect(file.schema == 1 && file.onset_packets == 5)
+        #expect(Set(file.cases.map(\.id)).count == 7)
+        for entry in file.cases {
+            let sameQuestion = entry.initial_prompt && entry.new_prompt_after == nil
+            #expect(entry.clicks == (sameQuestion && entry.reply == "确认" ? 1 : 0))
+            #expect(entry.pending == !sameQuestion)
+        }
+        #expect(file.upload.close_code == 4400)
+        #expect(file.upload.diagnostics == 1 && !file.upload.allow_raw_reason)
+    }
+
     @Test("Swift FreefallCore matches gate1_cases, arbiter_cases, keys_cases, plan_cases, and pending_swift.json")
     func swiftMatchesSharedClientContractFixtures() throws {
         let pendingFile: PendingFile = try Self.load("pending_swift.json")
