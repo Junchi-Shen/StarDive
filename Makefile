@@ -428,6 +428,6 @@ bench-check: bench-smoke venv
 		tests/test_fastbrain_voice_dial_perf.py::test_discarded_confirmation_does_not_block_next_command \
 		tests/test_fastbrain_voice_dial_perf.py::test_verified_short_approval_resumes_without_uploading_reply \
 		tests/test_agent_trace.py::test_duplex_emits_sanitized_stderr_traces_for_speaker_rejected_and_live_4400 \
-		tests/test_benchmark_controls.py tests/test_benchmark_release.py tests/test_benchmark_displays.py
+		tests/test_benchmark_controls.py tests/test_benchmark_release.py tests/test_benchmark_displays.py tests/test_write_waits.py
 	@$(PY) scripts/bench_regressions.py $(if $(SPEECH_CONTROLS),--speech-controls "$(SPEECH_CONTROLS)") \
 		$(if $(SEMANTIC_INDEX),--semantic-index "$$SEMANTIC_INDEX")
