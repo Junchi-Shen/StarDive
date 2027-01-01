@@ -151,9 +151,24 @@ def replay_displays(doc: dict) -> dict:
     modes = {m["id"]: m for m in profiles}
     entries = {(w, h, m["browser_dpr"], m["zoom"]) for m in profiles for w, h in [m["raster"]]}
     check(
-        len(modes) == len(entries) == len(profiles) == 40 and sum(m["zoom"] == 100 for m in profiles) == 32,
+        len(modes) == len(entries) == len(profiles) == 41 and sum(m["zoom"] == 100 for m in profiles) == 33,
         "unexpected display profiles",
     )
+    # Eight distinct unscaled desktop sizes among the six leading
+    # worldwide and Chinese web samples, plus two earlier China entries.
+    web_sizes = {
+        (1920, 1080),
+        (1536, 864),
+        (1366, 768),
+        (1280, 720),
+        (2560, 1440),
+        (1440, 900),
+        (1707, 1067),
+        (1800, 1125),
+        (1280, 1200),
+        (2560, 1600),
+    }
+    check({(w, h, 1, 100) for w, h in web_sizes} <= entries, "missing unscaled web desktop size")
     check({(3840, 2160, dpr, 100) for dpr in (1, 1.25, 1.5, 1.75, 2)} <= entries, "incomplete scale comparison")
     remaining = {
         f"{k}.{layout}.{goal}"
@@ -162,7 +177,7 @@ def replay_displays(doc: dict) -> dict:
         for goal in goals
         if m["zoom"] == 100 or goal in browser
     }
-    check(len(remaining) == 3968, "wrong screen exposure count")
+    check(len(remaining) == 4080, "wrong screen exposure count")
     digests = set()
     covered = changes = restored = 0
     for key, bounds, screen_point, dpr, visibility, receipt, reflow in doc["screens"]:
@@ -206,7 +221,7 @@ def replay_displays(doc: dict) -> dict:
                 and abs(expected - screen_point[i]) <= 0.0001,
                 "incorrect projected click",
             )
-    check(not remaining and (covered, restored, changes) == (1240, 2, 744), "incomplete screen conditions")
+    check(not remaining and (covered, restored, changes) == (1275, 2, 765), "incomplete screen conditions")
     return dict(
         profiles=len(profiles),
         layouts=len(layouts),

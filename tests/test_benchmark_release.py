@@ -59,7 +59,20 @@ def test_offline_projection_matches_the_declared_program():
     assert actual["original"] >= 1000 and actual["components"] == 18
     assert actual["decisions"] == 8 and actual["release"] is False
     assert actual["windows"] == dict(profiles=32, instances=120, changes=672)
-    assert actual["displays"] == dict(profiles=40, layouts=16, goals=7, cases=3968, obscured=1240, reflow=2, moved=744)
+    assert actual["displays"] == dict(profiles=41, layouts=16, goals=7, cases=4080, obscured=1275, reflow=2, moved=765)
+
+
+@pytest.mark.parametrize("geometry", [(1800, 1125), (1707, 1067), (1280, 1200), (2560, 1600)])
+def test_replaying_the_same_number_of_samples_cannot_hide_a_missing_desktop(geometry):
+    document = smoke.load_contract()
+    item = next(
+        profile
+        for profile in document["display_profiles"]
+        if tuple(profile["raster"]) == geometry and profile["browser_dpr"] == 1 and profile["zoom"] == 100
+    )
+    item["raster"][1] += 1
+    with pytest.raises(ValueError, match="missing unscaled web desktop size"):
+        smoke.replay_displays(document)
 
 
 @pytest.mark.parametrize(

@@ -28,7 +28,7 @@ def test_actual_control_centres_survive_the_current_display_pipeline():
             cu, cv = vision.logical_to_norm(*point, bw, bh, bx, by)
             assert vision.map_crop_region_norm_to_global_norm(cu, cv, box) == point, key
         checked += 1
-    assert checked == 3968
+    assert checked == 4080
 
 
 def test_actual_modes_preserve_offsets_when_an_external_screen_is_left_or_above():
